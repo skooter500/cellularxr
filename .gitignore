@@ -1,4 +1,19 @@
-# Video and audio: too big for git (GitHub rejects files over 100 MB)
+# Godot
+.godot/
+/build/
+/android/
+*.apk
+*.aab
+*.idsig
+
+# Signing keys: never commit
+*.keystore
+*.jks
+
+# Commercial fonts that can't be redistributed (see README)
+/fonts/
+
+# Video and audio captures
 *.mp4
 *.mov
 *.mkv
@@ -6,25 +21,12 @@
 *.avi
 *.wav
 
-# Clips cut from the source video
-/extracts/
-
-# Kdenlive backups, proxies and render scripts
-*.kdenlive~
-*.kdenlive.bak
-*.mlt
-/proxy/
-/.backup/
-
-# Partial files and logs
-*.part
-*.tmp
+# Logs, partial files, OS and editor files
 *.log
-
-# OS and editor files
+*.tmp
+*.part
 .DS_Store
 Thumbs.db
 .directory
-.Trash-*/
 *.swp
 .vscode/

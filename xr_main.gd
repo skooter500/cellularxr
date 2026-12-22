@@ -1,0 +1,811 @@
+extends Node3D
+## XR version of the GPU 3D cellular automaton: passthrough, hand tracking,
+## and the sKuareWave UX framework (HoloButton cubes from button.tscn,
+## analog.tscn sliders, tip.tscn fingertip areas, hand.gd's pinch gesture,
+## xr_camera_3d.gd's recentring).
+##
+##   - Touch a button with an index fingertip; touch a slider's cube and
+##     move your finger up/down to drag it.
+##   - Pinch inside the cube to grab it and move/turn it.
+##   - Pinch a corner handle and drag to scale the cube (the opposite corner
+##     stays put); pinch two corners, one per hand, and pull apart / push
+##     together to scale it about their midpoint (and spin it).
+##   - Mode button: Off / Draw / Erase. In Draw, an index fingertip inside the
+##     cube brings cells to life; in Erase it clears them.
+##   - Survive / Birth panels: 27 toggles each = neighbour counts 0..26.
+
+const BUTTON := preload("res://button.tscn")
+const ANALOG := preload("res://analog.tscn")
+const LABEL := preload("res://label.tscn")
+const TIP := preload("res://tip.tscn")
+const HAND_SCRIPT := preload("res://hand.gd")
+const XR_CAMERA_SCRIPT := preload("res://xr_camera_3d.gd")
+const HAND_MAT := preload("res://examples/bge/trans.tres")
+const LEFT_HAND := preload("res://addons/hand_pose_detector/hands/LeftHandHumanoid.gltf")
+const RIGHT_HAND := preload("res://addons/hand_pose_detector/hands/RightHandHumanoid.gltf")
+
+const GRID_SIZES := [32, 48, 64, 80]   # bigger lags on standalone headsets
+const PANEL_DISTANCE := 1.05       # rig origin in front of the head (m): the player stands 0.5 m back from the layout's head point
+const HEAD := Vector3(0, 0.16, 0.55)  # the layout's head point in rig space: panels face it, sliders arc around it
+const BTN := 0.045                 # transport button cube size (m)
+const BIT := 0.052                 # rule-grid button cube size (m)
+const BIT_PITCH := 0.07
+const SLIDER_H := 0.42
+const SLIDER_ARC_R := 0.6          # sliders stand on an arc this far from the head
+const SLIDER_ARC_START := deg_to_rad(38.0)
+const SLIDER_ARC_STEP := deg_to_rad(8.5)
+const SLIDER_BASE_Y := -0.28
+const PRESET_BTN := 0.06
+const GRAB_SMOOTH := 8.0           # higher = snappier; the cube eases toward the pinch pose
+const MOMENTARY_COOLDOWN_MS := 350
+const MAX_STEPS_PER_FRAME := 4
+const MIN_SIZE := 0.1
+const MAX_SIZE := 1.5
+const CORNER_GRAB_R := 0.045        # m: pinch this close to a corner to grab it
+const CORNER_HANDLE := 0.022        # m: size of the corner handle cubes
+const COLOR_MODES := ["State", "Rainbow", "Distance", "RGB"]
+
+var sim: CAGpu
+var mat: ShaderMaterial
+var xr_interface: XRInterface
+var origin: XROrigin3D
+var camera: XRCamera3D
+var hands: Array[XRNode3D] = []
+var _tips := {}                    # hand -> fingertip Area3D
+var rig: Node3D
+var vol_root: Node3D
+var bounds: MeshInstance3D
+var bounds_mat: StandardMaterial3D
+var info_label: Label3D
+var preset_label: Label3D
+
+var running := true
+var steps_per_second := 10.0
+var _accum := 0.0
+var _rate_counter := 0
+var _rate_timer := 0.0
+var _measured_rate := 0.0
+var preset_index := 0
+var grid_index := 2
+var _grid_count := GRID_SIZES.size()  # Quest stops at 64^3
+var color_mode := 1
+var auto_spin := true
+var spin_speed := 0.2
+
+var trail_seconds := 0.0           # persistence: seconds for the afterimage to fade (0 = off)
+var trail_opacity := 0.2
+var _preset_buttons: Array[HoloButton] = []
+var _survive_buttons: Array[HoloButton] = []
+var _birth_buttons: Array[HoloButton] = []
+var _sliders := {}                 # title -> analog grab node
+var _buttons := {}                 # name -> HoloButton
+var _last_press := {}              # HoloButton -> msec
+
+# Pinch grabbing
+var _grabbers: Array[XRNode3D] = []
+var _was_pinching := {}
+var _grab_offset := Transform3D()
+var _two := {}
+var audio: CAAudio
+const HAND_MODES := ["Off", "Draw", "Erase"]
+const BRUSH_RADIUS_M := 0.01       # fingertip brush radius in the real world
+var hand_mode := 0                 # 0 off, 1 draw, 2 erase
+var _last_paint := {}              # hand -> last fingertip cell position, for gap-free strokes
+var _corner_of := {}               # grabbing hand -> corner index (0..7), or -1 when moving
+var _corner_drag := {}             # one-hand corner drag: anchor, start corner, start transform
+var _handles: Array[MeshInstance3D] = []
+var _handle_mat: StandardMaterial3D
+var _handle_hot_mat: StandardMaterial3D
+var _target := Transform3D()       # where the pinch wants the cube; vol_root eases toward it
+var _has_target := false
+
+
+func _ready() -> void:
+	sim = CAGpu.new()
+	_setup_environment()
+	rig = Node3D.new()
+	rig.name = "rig"
+	add_child(rig)
+	_setup_xr_rig()
+	_build_volume()
+	_build_ui()
+	if not sim.is_valid():
+		info_label.text = "Compute shaders unavailable on this renderer"
+		return
+	_set_grid(grid_index)
+	_apply_preset(0)
+	_start_xr()
+
+
+func _exit_tree() -> void:
+	mat.set_shader_parameter("cells", null)
+	mat.set_shader_parameter("trails", null)
+	mat.set_shader_parameter("occupancy", null)
+	sim.free_all()
+
+
+# ---------------------------------------------------------------- XR setup
+
+func _setup_environment() -> void:
+	var env := Environment.new()
+	env.background_mode = Environment.BG_CLEAR_COLOR
+	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color.WHITE
+	var we := WorldEnvironment.new()
+	we.environment = env
+	add_child(we)
+
+
+func _setup_xr_rig() -> void:
+	origin = XROrigin3D.new()
+	add_child(origin)
+	camera = XRCamera3D.new()
+	camera.set_script(XR_CAMERA_SCRIPT)
+	camera.near = 0.01
+	camera.set("spawn_in_front", rig)
+	camera.set("distance_in_front", -PANEL_DISTANCE)
+	origin.add_child(camera)
+	for side in ["left", "right"]:
+		var h := _make_hand(side)
+		origin.add_child(h)
+		hands.append(h)
+
+
+func _make_hand(side: String) -> XRNode3D:
+	var hand := XRNode3D.new()
+	hand.set_script(HAND_SCRIPT)
+	hand.name = side
+	hand.tracker = "/user/hand_tracker/" + side
+	hand.show_when_tracked = true
+	hand.visible = false  # shown by XRNode3D once the hand is tracked
+	var g: Label3D = LABEL.instantiate()
+	g.name = "gesture"
+	g.visible = false
+	hand.add_child(g)
+	var model: Node3D = (LEFT_HAND if side == "left" else RIGHT_HAND).instantiate()
+	hand.add_child(model)
+	var skel: Skeleton3D = model.find_children("*", "Skeleton3D", true, false)[0]
+	var mod := XRHandModifier3D.new()
+	mod.hand_tracker = hand.tracker
+	skel.add_child(mod)
+	for mi: MeshInstance3D in model.find_children("*", "MeshInstance3D", true, false):
+		mi.set_surface_override_material(0, HAND_MAT)
+	# tip.tscn is saved on bone 24 (the little finger); setting only bone_name
+	# outside the tree doesn't re-resolve the index, so set both.
+	var tip: BoneAttachment3D = TIP.instantiate()
+	skel.add_child(tip)
+	var bone := ("Left" if side == "left" else "Right") + "IndexTip"
+	tip.bone_name = bone
+	tip.bone_idx = skel.find_bone(bone)
+	_tips[hand] = tip.get_child(0)
+	return hand
+
+
+func _start_xr() -> void:
+	xr_interface = XRServer.find_interface("OpenXR")
+	if not (xr_interface and xr_interface.is_initialized()):
+		print("OpenXR not running - desktop preview")
+		return
+	print("OpenXR initialised")
+	var vp := get_viewport()
+	vp.use_xr = true
+	vp.transparent_bg = true
+	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+	# No foveation / variable-rate shading: it pixelated the voxels.
+	vp.vrs_mode = Viewport.VRS_DISABLED
+	if OS.get_model_name().to_lower().contains("quest"):
+		_grid_count = GRID_SIZES.find(64) + 1
+	xr_interface.session_begun.connect(_on_session_begun)
+	xr_interface.pose_recentered.connect(func() -> void: camera.center())
+	_enable_passthrough()
+
+
+func _enable_passthrough() -> void:
+	var modes: Array = xr_interface.get_supported_environment_blend_modes()
+	if XRInterface.XR_ENV_BLEND_MODE_ALPHA_BLEND in modes:
+		xr_interface.environment_blend_mode = XRInterface.XR_ENV_BLEND_MODE_ALPHA_BLEND
+		print("Passthrough: alpha blend")
+	elif xr_interface.is_passthrough_supported():
+		print("Passthrough: start_passthrough ", xr_interface.start_passthrough())
+	else:
+		print("Passthrough not supported")
+
+
+func _on_session_begun() -> void:
+	var rate: float = xr_interface.get_display_refresh_rate()
+	for r in xr_interface.get_available_display_refresh_rates():
+		if r > rate and r <= 90.0:
+			rate = r
+	if rate > 0.0:
+		xr_interface.set_display_refresh_rate(rate)
+		Engine.physics_ticks_per_second = int(rate)
+
+
+# ---------------------------------------------------------------- volume
+
+func _build_volume() -> void:
+	vol_root = Node3D.new()
+	vol_root.name = "volume"
+	vol_root.position = Vector3(0, 0.14, -0.3)
+	vol_root.scale = Vector3.ONE * 0.4
+	rig.add_child(vol_root)
+
+	mat = ShaderMaterial.new()
+	mat.shader = load("res://shaders/volume.gdshader")
+	mat.set_shader_parameter("trail_strength", trail_opacity)
+	mat.set_shader_parameter("shadows", false)
+	mat.set_shader_parameter("color_mode", color_mode)
+	mat.set_shader_parameter("light_dir", Vector3(0.4, 0.8, 0.45))
+	var box := BoxMesh.new()
+	box.size = Vector3.ONE
+	var vol := MeshInstance3D.new()
+	vol.mesh = box
+	vol.material_override = mat
+	vol.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	vol_root.add_child(vol)
+
+	bounds = MeshInstance3D.new()
+	var im := ImmediateMesh.new()
+	im.surface_begin(Mesh.PRIMITIVE_LINES)
+	for i in 8:
+		for bit in [1, 2, 4]:
+			var j: int = i ^ bit
+			if j > i:
+				im.surface_add_vertex(_corner(i))
+				im.surface_add_vertex(_corner(j))
+	im.surface_end()
+	bounds.mesh = im
+	bounds_mat = StandardMaterial3D.new()
+	bounds_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	bounds_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	bounds_mat.albedo_color = Color(1, 1, 1, 0.25)
+	bounds.material_override = bounds_mat
+	vol_root.add_child(bounds)
+
+	audio = CAAudio.new()
+	audio.name = "sound"
+	audio.unit_size = 1.5
+	audio.max_db = 6.0
+	vol_root.add_child(audio)
+
+	# Corner handles: pinch one to drag-scale the cube.
+	_handle_mat = StandardMaterial3D.new()
+	_handle_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_handle_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_handle_mat.albedo_color = Color(1, 1, 1, 0.35)
+	_handle_hot_mat = _handle_mat.duplicate()
+	_handle_hot_mat.albedo_color = Color(0.4, 1.0, 1.0, 0.95)
+	var hbox := BoxMesh.new()
+	hbox.size = Vector3.ONE * CORNER_HANDLE
+	for i in 8:
+		var hm := MeshInstance3D.new()
+		hm.name = "corner_%d" % i
+		hm.mesh = hbox
+		hm.material_override = _handle_mat
+		hm.position = _corner(i)
+		hm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		vol_root.add_child(hm)
+		_handles.append(hm)
+
+
+func _corner(i: int) -> Vector3:
+	return Vector3((i & 1) - 0.5, ((i >> 1) & 1) - 0.5, ((i >> 2) & 1) - 0.5)
+
+
+# ---------------------------------------------------------------- UI
+
+func _panel(panel_name: String, pos: Vector3, tilt := false) -> Node3D:
+	var p := Node3D.new()
+	p.name = panel_name
+	p.position = pos
+	if tilt:
+		p.basis = Basis.looking_at(pos - HEAD, Vector3.UP)  # +Z points at the head
+	else:
+		p.rotation.y = atan2(HEAD.x - pos.x, HEAD.z - pos.z)  # +Z faces the head
+	rig.add_child(p)
+	return p
+
+
+func _label(parent: Node3D, text: String, pos: Vector3, font_size := 28) -> Label3D:
+	var l: Label3D = LABEL.instantiate()
+	l.text = text
+	l.font_size = font_size
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	l.position = pos
+	parent.add_child(l)
+	return l
+
+
+func _button(parent: Node3D, bname: String, text: String, pos: Vector3, hue: float,
+		toggle: bool, cb: Callable, size := BTN, text_on_face := false) -> HoloButton:
+	var b: HoloButton = BUTTON.instantiate()
+	b.name = bname
+	b.use_random_colors = false
+	b.out_color = Color.from_hsv(hue, 0.85, 1.0, 0.12 if text_on_face else 0.3)
+	b.in_color = Color.from_hsv(hue, 0.55, 1.0, 0.85)
+	b.btype = HoloButton.BType.TOGGLE if toggle else HoloButton.BType.IN_OUT
+	b.position = pos
+	b.scale = Vector3.ONE * (size / 0.06)
+	parent.add_child(b)
+	var l: Label3D
+	if text_on_face:
+		l = _label(parent, text, pos + Vector3(0, 0, size * 0.5 + 0.002), int(clampf(size * 1400.0, 30.0, 80.0)))
+	else:
+		l = _label(parent, text, pos + Vector3(0, size * 0.5 + 0.014, 0), 30)
+	b.set_meta("label", l)
+	b.area_entered.connect(func(area: Area3D) -> void: _on_button(b, area, toggle, cb))
+	_buttons[bname] = b
+	return b
+
+
+func _on_button(b: HoloButton, area: Area3D, toggle: bool, cb: Callable) -> void:
+	if not area.is_in_group("finger_tip"):
+		return
+	if not toggle:
+		var now := Time.get_ticks_msec()
+		if now - int(_last_press.get(b, -100000)) < MOMENTARY_COOLDOWN_MS:
+			return
+		_last_press[b] = now
+	cb.call(b)
+
+
+func _is_on(b: HoloButton) -> bool:
+	return b.state == HoloButton.State.ON
+
+
+func _set_toggle(b: HoloButton, on: bool) -> void:
+	if on:
+		b.turn_on()
+	else:
+		b.turn_off()
+
+
+func _slider(parent: Node3D, title: String, pos: Vector3, mn: float, mx: float, val: float,
+		whole: bool, hue: float, cb: Callable) -> Node:
+	var a: Node3D = ANALOG.instantiate()
+	a.name = title
+	a.position = pos
+	var grab = a.get_node("grab")
+	grab.use_random_colors = false
+	grab.out_color = Color.from_hsv(hue, 0.85, 1.0, 0.45)
+	grab.in_color = Color.from_hsv(hue, 0.55, 1.0, 0.85)
+	grab.min = mn
+	grab.max = mx
+	grab.value = val
+	grab.whole = whole
+	grab.height = SLIDER_H
+	parent.add_child(a)
+	var t: Label3D = a.get_node("title")
+	t.text = title
+	t.font_size = 36
+	grab.value_changed.connect(cb)
+	_sliders[title] = grab
+	return grab
+
+
+func _build_ui() -> void:
+	info_label = _label(rig, "", vol_root.position + Vector3(0, 0.27, 0), 44)
+
+	# --- Centre: transport + render toggles
+	var c := _panel("centre", Vector3(0, -0.12, 0.02))
+	preset_label = _label(c, "", Vector3(0, 0.08, 0), 48)
+	var row_a := [
+		["play", "Play", 0.33, true, func(b): _set_running(_is_on(b))],
+		["step", "Step", 0.55, false, func(_b): sim.step()],
+		["reseed", "Reseed", 0.08, false, func(_b): sim.reseed()],
+		["noise", "+Noise", 0.15, false, func(_b): sim.add_noise()],
+		["random", "Random", 0.8, false, func(_b): _random_rule()],
+		["prev", "Prev", 0.6, false, func(_b): _apply_preset(posmod(preset_index - 1, CARules.PRESETS.size()))],
+		["next", "Next", 0.6, false, func(_b): _apply_preset(posmod(preset_index + 1, CARules.PRESETS.size()))],
+		["sound", "Sound", 0.2, true, func(b): audio.muted = not _is_on(b)],
+	]
+	_row(c, row_a, 0.0)
+	var row_b := [
+		["nbhd", "Moore", 0.45, true, func(b): _set_neighbourhood(1 if _is_on(b) else 0)],
+		["wrap", "Wrap", 0.5, true, func(b): sim.wrap = _is_on(b)],
+		["colour", "Rainbow", 0.9, false, func(b): _cycle_colour(b)],
+		["shadows", "Shadow", 0.7, true, func(b): mat.set_shader_parameter("shadows", _is_on(b))],
+		["dying", "Dying", 0.0, true, func(b): mat.set_shader_parameter("show_dying", _is_on(b))],
+		["grid", "64^3", 0.25, false, func(b): _cycle_grid(b)],
+		["spin", "Spin", 0.38, true, func(b): auto_spin = _is_on(b)],
+		["recenter", "Center", 0.12, false, func(_b): camera.center()],
+		["handmode", "Off", 0.02, false, func(b): _cycle_hand_mode(b)],
+	]
+	_row(c, row_b, -0.085)
+	_set_toggle(_buttons["play"], true)
+	_set_toggle(_buttons["wrap"], true)
+	_set_toggle(_buttons["dying"], true)
+	_set_toggle(_buttons["spin"], true)
+	_set_toggle(_buttons["sound"], true)
+
+	# --- Left: rule editor (survive / birth neighbour counts)
+	var l := _panel("rules", Vector3(-0.6, -0.02, 0.3))
+	_label(l, "Survive", Vector3(0, 0.36, 0), 64)
+	_label(l, "Birth", Vector3(0, 0.07, 0), 64)
+	for n in 27:
+		var col := n % 9
+		var row := n / 9
+		var x := (col - 4) * BIT_PITCH
+		var nn := n
+		_survive_buttons.append(_button(l, "survive_%d" % n, str(n), Vector3(x, 0.30 - row * BIT_PITCH, 0),
+			0.32, true, func(b): _on_bit(true, nn, _is_on(b)), BIT, true))
+		_birth_buttons.append(_button(l, "birth_%d" % n, str(n), Vector3(x, 0.01 - row * BIT_PITCH, 0),
+			0.58, true, func(b): _on_bit(false, nn, _is_on(b)), BIT, true))
+
+	# --- Right: sliders
+	_slider(_arc_slot(0), "Speed", Vector3.ZERO, 1, 60, steps_per_second, true, 0.33,
+		func(v): steps_per_second = v)
+	_slider(_arc_slot(1), "States", Vector3.ZERO, 2, 20, 5, true, 0.0,
+		func(v): _set_states(int(v)))
+	_slider(_arc_slot(2), "Radius", Vector3.ZERO, 1, 32, 6, true, 0.08,
+		func(v): sim.seed_radius = v)
+	_slider(_arc_slot(3), "Density", Vector3.ZERO, 0.05, 1.0, 0.4, false, 0.15,
+		func(v): sim.density = v)
+	_slider(_arc_slot(4), "Palette", Vector3.ZERO, 0.0, 1.0, 0.0, false, 0.9,
+		func(v): mat.set_shader_parameter("palette_shift", v))
+	_slider(_arc_slot(5), "Edges", Vector3.ZERO, 0.0, 1.0, 0.3, false, 0.7,
+		func(v): mat.set_shader_parameter("edge_strength", v))
+	_slider(_arc_slot(6), "Spin", Vector3.ZERO, -1.0, 1.0, spin_speed, false, 0.38,
+		func(v): spin_speed = v)
+	_slider(_arc_slot(7), "Persist", Vector3.ZERO, 0.0, 5.0, trail_seconds, false, 0.48,
+		func(v):
+			trail_seconds = v
+			_update_trail_params())
+	_slider(_arc_slot(8), "Glow", Vector3.ZERO, 0.0, 1.0, trail_opacity, false, 0.85,
+		func(v):
+			trail_opacity = v
+			_update_trail_params())
+
+	_slider(_arc_slot(9), "Volume", Vector3.ZERO, 0.0, 1.0, audio.level, false, 0.2,
+		func(v): audio.level = v)
+
+	# --- Below the transport: presets on a tilted desk
+	var pp := _panel("presets", Vector3(0, -0.46, 0.22), true)
+	var cols := 3
+	for i in CARules.PRESETS.size():
+		var idx := i
+		var x := (i % cols - 1) * 0.25 - 0.08
+		var y := 0.24 - (i / cols) * 0.08
+		var b := _button(pp, "preset_%d" % i, "", Vector3(x, y, 0), float(i) / CARules.PRESETS.size(),
+			true, func(_b): _apply_preset(idx), PRESET_BTN, true)
+		var pl := _label(pp, CARules.PRESETS[i].name, Vector3(x + PRESET_BTN * 0.5 + 0.012, y, 0), 40)
+		pl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+		_preset_buttons.append(b)
+
+
+## A node on the right-hand arc around the head, turned to face it, for slider i.
+func _arc_slot(i: int) -> Node3D:
+	var a := SLIDER_ARC_START + i * SLIDER_ARC_STEP
+	var pos := HEAD + Vector3(sin(a) * SLIDER_ARC_R, 0.0, -cos(a) * SLIDER_ARC_R)
+	pos.y = SLIDER_BASE_Y
+	return _panel("slider_%d" % i, pos)
+
+
+func _row(parent: Node3D, items: Array, y: float) -> void:
+	var pitch := 0.08
+	var x0 := -pitch * (items.size() - 1) * 0.5
+	for i in items.size():
+		var it: Array = items[i]
+		_button(parent, it[0], it[1], Vector3(x0 + i * pitch, y, 0), it[2], it[3], it[4])
+
+
+# ---------------------------------------------------------------- actions
+
+func _update_trail_params() -> void:
+	mat.set_shader_parameter("trail_strength", trail_opacity)
+	if trail_seconds <= 0.0:
+		sim.clear_trails()
+
+
+func _set_running(on: bool) -> void:
+	running = on
+
+
+func _set_neighbourhood(nb: int) -> void:
+	sim.neighborhood = nb
+	_buttons["nbhd"].get_meta("label").text = "Moore" if nb == 0 else "VonN"
+	_set_toggle(_buttons["nbhd"], nb == 1)
+	_update_rule_label(true)
+
+
+func _set_states(v: int) -> void:
+	sim.states = v
+	mat.set_shader_parameter("states", v)
+	_update_rule_label(true)
+
+
+func _cycle_colour(b: HoloButton) -> void:
+	color_mode = (color_mode + 1) % COLOR_MODES.size()
+	mat.set_shader_parameter("color_mode", color_mode)
+	b.get_meta("label").text = COLOR_MODES[color_mode]
+
+
+func _cycle_hand_mode(b: HoloButton) -> void:
+	hand_mode = (hand_mode + 1) % HAND_MODES.size()
+	b.get_meta("label").text = HAND_MODES[hand_mode]
+	_last_paint.clear()
+	_update_bounds_colour()
+
+
+## Cube outline: cyan while grabbed, green in Draw, red in Erase, else faint white.
+func _update_bounds_colour() -> void:
+	if not _grabbers.is_empty():
+		bounds_mat.albedo_color = Color(0.4, 1.0, 1.0, 0.8)
+	elif hand_mode == 1:
+		bounds_mat.albedo_color = Color(0.3, 1.0, 0.4, 0.7)
+	elif hand_mode == 2:
+		bounds_mat.albedo_color = Color(1.0, 0.3, 0.3, 0.7)
+	else:
+		bounds_mat.albedo_color = Color(1, 1, 1, 0.25)
+
+
+## Draw / Erase: each index fingertip inside the cube paints a capsule from
+## where it was last frame to where it is now. Pinching hands don't paint.
+func _update_paint() -> void:
+	if hand_mode == 0:
+		return
+	var n := float(sim.size)
+	var inv := vol_root.global_transform.affine_inverse()
+	var r := maxf(0.8, BRUSH_RADIUS_M / (vol_root.scale.x / n))
+	for h in hands:
+		var ok: bool = h.visible and h not in _grabbers and h.get("gesture") != "Index Pinch"
+		var local := inv * _pinch_point(h)
+		if ok and absf(local.x) <= 0.5 and absf(local.y) <= 0.5 and absf(local.z) <= 0.5:
+			var c := (local + Vector3.ONE * 0.5) * n
+			var prev: Vector3 = _last_paint.get(h, c)
+			sim.paint(prev, c, r, 1.0 if hand_mode == 1 else 0.0)
+			_last_paint[h] = c
+		else:
+			_last_paint.erase(h)
+
+
+func _cycle_grid(b: HoloButton) -> void:
+	_set_grid((grid_index + 1) % _grid_count)
+	sim.reseed()
+	b.get_meta("label").text = "%d^3" % GRID_SIZES[grid_index]
+
+
+func _set_grid(i: int) -> void:
+	i = mini(i, _grid_count - 1)
+	grid_index = i
+	sim.allocate(GRID_SIZES[i])
+	mat.set_shader_parameter("grid_size", GRID_SIZES[i])
+
+
+func _on_bit(survive: bool, n: int, on: bool) -> void:
+	if survive:
+		sim.survive_mask = (sim.survive_mask | (1 << n)) if on else (sim.survive_mask & ~(1 << n))
+	else:
+		sim.birth_mask = (sim.birth_mask | (1 << n)) if on else (sim.birth_mask & ~(1 << n))
+	_update_rule_label(true)
+
+
+func _apply_preset(i: int) -> void:
+	preset_index = i
+	var p: Dictionary = CARules.PRESETS[i]
+	var r := CARules.parse_rule(p.rule)
+	sim.survive_mask = r.survive
+	sim.birth_mask = r.birth
+	sim.seed_shape = p.shape   # radius and density stay as the sliders set them
+	_sliders["States"].set_value(r.states)
+	_set_states(r.states)
+	_set_neighbourhood(r.neighborhood)
+	_sync_bits()
+	for k in _preset_buttons.size():
+		_set_toggle(_preset_buttons[k], k == i)
+	_update_rule_label(false)
+	sim.reseed()
+
+
+func _random_rule() -> void:
+	var s := 0
+	var b := 0
+	for k in randi_range(1, 8):
+		s |= 1 << randi_range(0, 26)
+	for k in randi_range(1, 4):
+		b |= 1 << randi_range(1, 12)
+	sim.survive_mask = s
+	sim.birth_mask = b
+	var states := randi_range(2, 12)
+	_sliders["States"].set_value(states)
+	_set_states(states)
+	_set_neighbourhood(0 if randf() < 0.85 else 1)
+	_sync_bits()
+	_update_rule_label(true)
+	sim.reseed()
+
+
+func _sync_bits() -> void:
+	for n in 27:
+		_set_toggle(_survive_buttons[n], (sim.survive_mask >> n) & 1 == 1)
+		_set_toggle(_birth_buttons[n], (sim.birth_mask >> n) & 1 == 1)
+
+
+func _update_rule_label(custom: bool) -> void:
+	if preset_label == null:
+		return
+	var rule := CARules.rule_string(sim.survive_mask, sim.birth_mask, sim.states, sim.neighborhood)
+	var pname: String = CARules.PRESETS[preset_index].name
+	if custom and rule != CARules.PRESETS[preset_index].rule.replace(" ", ""):
+		pname = "Custom"
+	preset_label.text = "%s    %s" % [pname, rule]
+
+
+# ---------------------------------------------------------------- loop
+
+func _process(delta: float) -> void:
+	if not sim.is_valid():
+		return
+	if running:
+		_accum += delta * steps_per_second
+		var n := mini(int(_accum), MAX_STEPS_PER_FRAME)
+		_accum -= n
+		if _accum > MAX_STEPS_PER_FRAME:
+			_accum = 0.0
+		if n > 0:
+			sim.step(n)
+			_rate_counter += n
+	_update_paint()
+	mat.set_shader_parameter("cells", sim.current_texture())
+	if trail_seconds > 0.0:
+		# Vanished cells linger as fading cubes for trail_seconds; new cells
+		# appear at full strength.
+		sim.update_trails(delta / trail_seconds, 1.0,
+			mat.get_shader_parameter("show_dying") != false)
+		mat.set_shader_parameter("trails", sim.trail_texture())
+	mat.set_shader_parameter("trails_on", trail_seconds > 0.0)
+	sim.update_occupancy()
+	mat.set_shader_parameter("occupancy", sim.occupancy_texture())
+	mat.set_shader_parameter("use_occupancy", true)
+
+	audio.update_from(sim, steps_per_second, trail_seconds, running)
+	_update_grab(delta)
+	_update_handles()
+	if auto_spin and not _has_target:
+		vol_root.rotate_object_local(Vector3.UP, spin_speed * delta)
+
+	_rate_timer += delta
+	if _rate_timer >= 0.5:
+		_measured_rate = _rate_counter / _rate_timer
+		_rate_counter = 0
+		_rate_timer = 0.0
+		info_label.text = "gen %d   %.0f gen/s   %d fps   %d^3" % [
+			sim.generation, _measured_rate, Engine.get_frames_per_second(), sim.size]
+
+
+# ---------------------------------------------------------------- pinch grab
+
+func _pinch_point(h: XRNode3D) -> Vector3:
+	return (_tips[h] as Node3D).global_position
+
+
+func _hand_pose(h: XRNode3D) -> Transform3D:
+	return Transform3D(h.global_basis.orthonormalized(), _pinch_point(h))
+
+
+func _inside_volume(p: Vector3) -> bool:
+	var local := vol_root.global_transform.affine_inverse() * p
+	var margin := 0.05 / vol_root.scale.x
+	return absf(local.x) <= 0.5 + margin and absf(local.y) <= 0.5 + margin and absf(local.z) <= 0.5 + margin
+
+
+## Index of the cube corner within CORNER_GRAB_R of world point p, else -1.
+func _nearest_corner(p: Vector3) -> int:
+	var best := -1
+	var best_d := CORNER_GRAB_R
+	for i in 8:
+		var d := (vol_root.global_transform * _corner(i)).distance_to(p)
+		if d < best_d:
+			best_d = d
+			best = i
+	return best
+
+
+## Keeps the corner handles a fixed real-world size and lights the ones a
+## fingertip is near or holding.
+func _update_handles() -> void:
+	var hot := {}
+	for h in hands:
+		if h.visible:
+			var c := _nearest_corner(_pinch_point(h))
+			if c >= 0:
+				hot[c] = true
+	for h in _grabbers:
+		if int(_corner_of.get(h, -1)) >= 0:
+			hot[int(_corner_of[h])] = true
+	var inv := 1.0 / maxf(vol_root.scale.x, 0.001)
+	for i in 8:
+		_handles[i].scale = Vector3.ONE * inv
+		_handles[i].material_override = _handle_hot_mat if hot.has(i) else _handle_mat
+
+
+## Where the cube is heading: the eased-toward target while one exists.
+func _grab_base() -> Transform3D:
+	return _target if _has_target else vol_root.global_transform
+
+
+func _update_grab(delta: float) -> void:
+	var changed := false
+	for h in hands:
+		var pinching: bool = h.visible and h.get("gesture") == "Index Pinch"
+		var was: bool = _was_pinching.get(h, false)
+		_was_pinching[h] = pinching
+		if pinching and not was and h not in _grabbers:
+			var c := _nearest_corner(_pinch_point(h))
+			if c >= 0 or _inside_volume(_pinch_point(h)):
+				_grabbers.append(h)
+				_corner_of[h] = c
+				changed = true
+		elif not pinching and h in _grabbers:
+			_grabbers.erase(h)
+			_corner_of.erase(h)
+			changed = true
+	if changed:
+		_begin_grab()
+	if _grabbers.size() == 1 and int(_corner_of[_grabbers[0]]) >= 0:
+		# Corner drag: uniform scale about the opposite corner, so the grabbed
+		# corner follows the pinch along the cube's diagonal.
+		var d0: Vector3 = _corner_drag.corner - _corner_drag.anchor
+		var p: Vector3 = _pinch_point(_grabbers[0]) + _corner_drag.offset
+		var start_scale: float = _corner_drag.scale
+		var s := clampf((p - _corner_drag.anchor).dot(d0) / d0.length_squared(),
+			MIN_SIZE / start_scale, MAX_SIZE / start_scale)
+		var anchor: Vector3 = _corner_drag.anchor
+		_target = Transform3D(Basis(), anchor) * Transform3D(Basis().scaled(Vector3.ONE * s), Vector3.ZERO) \
+			* Transform3D(Basis(), -anchor) * _corner_drag.xform
+		_has_target = true
+	elif _grabbers.size() == 1:
+		_target = _hand_pose(_grabbers[0]) * _grab_offset
+		_has_target = true
+	elif _grabbers.size() == 2:
+		var a := _pinch_point(_grabbers[0])
+		var b := _pinch_point(_grabbers[1])
+		var mid := (a + b) * 0.5
+		var v := b - a
+		var start_scale: float = _two.scale
+		var s := clampf(maxf(a.distance_to(b), 0.01) / _two.dist, MIN_SIZE / start_scale, MAX_SIZE / start_scale)
+		var dyaw := atan2(v.x, v.z) - float(_two.yaw)
+		var t := Transform3D(Basis(Vector3.UP, dyaw).scaled(Vector3.ONE * s), Vector3.ZERO)
+		_target = Transform3D(Basis(), mid) * t * Transform3D(Basis(), -_two.mid) * _two.xform
+		_has_target = true
+	if _has_target:
+		_ease_toward_target(delta)
+
+
+## Moves, turns and scales the cube a frame-rate-independent fraction of the
+## way to _target (exponential smoothing), so the pinch drags it on a soft
+## spring and hand-tracking jitter is filtered out. After release it glides
+## to the last target and stops.
+func _ease_toward_target(delta: float) -> void:
+	var a := 1.0 - exp(-GRAB_SMOOTH * delta)
+	var cur := vol_root.global_transform
+	var cur_s := cur.basis.get_scale().x
+	var tgt_s := _target.basis.get_scale().x
+	var q := cur.basis.get_rotation_quaternion().slerp(_target.basis.get_rotation_quaternion(), a)
+	var sc := lerpf(cur_s, tgt_s, a)
+	var pos := cur.origin.lerp(_target.origin, a)
+	vol_root.global_transform = Transform3D(Basis(q).scaled(Vector3.ONE * sc), pos)
+	if _grabbers.is_empty() and pos.distance_to(_target.origin) < 0.0005 \
+			and absf(sc - tgt_s) < 0.0005 and q.angle_to(_target.basis.get_rotation_quaternion()) < 0.002:
+		vol_root.global_transform = _target
+		_has_target = false
+
+
+func _begin_grab() -> void:
+	_update_bounds_colour()
+	if _grabbers.size() == 1:
+		var base := _grab_base()
+		_grab_offset = _hand_pose(_grabbers[0]).affine_inverse() * base
+		var c := int(_corner_of[_grabbers[0]])
+		if c >= 0:
+			var corner := base * _corner(c)
+			_corner_drag = {"anchor": base * _corner(7 - c), "corner": corner,
+				"offset": corner - _pinch_point(_grabbers[0]), "xform": base,
+				"scale": base.basis.get_scale().x}
+	elif _grabbers.size() == 2:
+		var a := _pinch_point(_grabbers[0])
+		var b := _pinch_point(_grabbers[1])
+		var v := b - a
+		_two = {"mid": (a + b) * 0.5, "dist": maxf(a.distance_to(b), 0.01), "yaw": atan2(v.x, v.z),
+			"xform": _grab_base(), "scale": _grab_base().basis.get_scale().x}

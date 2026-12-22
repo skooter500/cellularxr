@@ -1,0 +1,13 @@
+[gd_scene format=3 uid="uid://cf4fvq6d5wdue"]
+
+[ext_resource type="Script" uid="uid://d0glkmrbjjk4f" path="res://label.gd" id="1_y38sv"]
+
+[node name="mode" type="Label3D" unique_id=851833323]
+auto_translate_mode = 1
+pixel_size = 0.0005
+modulate = Color(0.24099302, 6.4360003, 0, 0.792)
+text = "Major"
+font_size = 48
+outline_size = 0
+horizontal_alignment = 0
+script = ExtResource("1_y38sv")
