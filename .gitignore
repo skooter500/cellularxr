@@ -1,0 +1,30 @@
+# Video and audio: too big for git (GitHub rejects files over 100 MB)
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+*.wav
+
+# Clips cut from the source video
+/extracts/
+
+# Kdenlive backups, proxies and render scripts
+*.kdenlive~
+*.kdenlive.bak
+*.mlt
+/proxy/
+/.backup/
+
+# Partial files and logs
+*.part
+*.tmp
+*.log
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.directory
+.Trash-*/
+*.swp
+.vscode/
