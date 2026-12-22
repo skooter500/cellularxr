@@ -37,8 +37,6 @@ You need Godot 4.7. Clone the repo and open `project.godot`. The OpenXR vendors 
 2. Choose **Project > Install Android Build Template**.
 3. Connect the headset and export with the preset that matches it. Android builds start in `xr_main.tscn`.
 
-**Font:** the font in the video is Data 70, which is commercial and isn't included. Godot reports that it's missing and uses its default font. To use your own, save a TrueType font as `fonts/Data70K.ttf`.
-
 ## XR controls
 
 The XR version uses hand tracking.
@@ -80,3 +78,5 @@ They are all defined in [`ca_rules.gd`](ca_rules.gd), which is the place to add 
 Made by Bryan Duggan ([YouTube](https://www.youtube.com/@skooter500), [GitHub](https://github.com/skooter500)).
 
 Includes the [Godot XR Hand Pose Detector](https://github.com/Malcolmnixon/GodotXRHandPoseDetector) by Malcolm Nixon and the [Godot OpenXR Vendors plugin](https://github.com/GodotVR/godot_openxr_vendors). Their licences are in the `addons` folder.
+
+Fonts: Data 70 (ITC) and Hyperspace by Neale Davidson (Pixel Sagas). They belong to their owners and have their own licence terms.

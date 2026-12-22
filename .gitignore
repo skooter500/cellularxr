@@ -10,9 +10,6 @@
 *.keystore
 *.jks
 
-# Commercial fonts that can't be redistributed (see README)
-/fonts/
-
 # Video and audio captures
 *.mp4
 *.mov
