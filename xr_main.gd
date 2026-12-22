@@ -24,7 +24,7 @@ const HAND_MAT := preload("res://examples/bge/trans.tres")
 const LEFT_HAND := preload("res://addons/hand_pose_detector/hands/LeftHandHumanoid.gltf")
 const RIGHT_HAND := preload("res://addons/hand_pose_detector/hands/RightHandHumanoid.gltf")
 
-const GRID_SIZES := [32, 48, 64, 80]   # bigger lags on standalone headsets
+const GRID_SIZES := [32, 48, 64, 80, 96]
 const PANEL_DISTANCE := 1.05       # rig origin in front of the head (m): the player stands 0.5 m back from the layout's head point
 const HEAD := Vector3(0, 0.16, 0.55)  # the layout's head point in rig space: panels face it, sliders arc around it
 const BTN := 0.045                 # transport button cube size (m)
@@ -67,7 +67,6 @@ var _rate_timer := 0.0
 var _measured_rate := 0.0
 var preset_index := 0
 var grid_index := 2
-var _grid_count := GRID_SIZES.size()  # Quest stops at 64^3
 var color_mode := 1
 var auto_spin := true
 var spin_speed := 0.2
@@ -194,8 +193,6 @@ func _start_xr() -> void:
 	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 	# No foveation / variable-rate shading: it pixelated the voxels.
 	vp.vrs_mode = Viewport.VRS_DISABLED
-	if OS.get_model_name().to_lower().contains("quest"):
-		_grid_count = GRID_SIZES.find(64) + 1
 	xr_interface.session_begun.connect(_on_session_begun)
 	xr_interface.pose_recentered.connect(func() -> void: camera.center())
 	_enable_passthrough()
@@ -561,13 +558,12 @@ func _update_paint() -> void:
 
 
 func _cycle_grid(b: HoloButton) -> void:
-	_set_grid((grid_index + 1) % _grid_count)
+	_set_grid((grid_index + 1) % GRID_SIZES.size())
 	sim.reseed()
 	b.get_meta("label").text = "%d^3" % GRID_SIZES[grid_index]
 
 
 func _set_grid(i: int) -> void:
-	i = mini(i, _grid_count - 1)
 	grid_index = i
 	sim.allocate(GRID_SIZES[i])
 	mat.set_shader_parameter("grid_size", GRID_SIZES[i])
