@@ -64,6 +64,18 @@ func _ready() -> void:
 	if OS.has_environment("CA_PERSIST"):
 		bg_color.a = 1.0 - float(OS.get_environment("CA_PERSIST"))
 		_set_background(bg_color)
+	# Store-art renders: hide the UI, pick the colour mode.
+	if OS.has_environment("CA_NO_UI"):
+		ui_root.visible = false
+	if OS.has_environment("CA_DIST"):
+		camera.distance = float(OS.get_environment("CA_DIST"))
+		camera.auto_rotate = false
+	if OS.has_environment("CA_YAW"):
+		camera.yaw = float(OS.get_environment("CA_YAW"))
+	if OS.has_environment("CA_NO_BOX"):
+		bounds.visible = false
+	if OS.has_environment("CA_COLOR"):
+		mat.set_shader_parameter("color_mode", int(OS.get_environment("CA_COLOR")))
 
 
 func _exit_tree() -> void:

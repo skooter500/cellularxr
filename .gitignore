@@ -27,3 +27,6 @@ Thumbs.db
 .directory
 *.swp
 .vscode/
+
+# Raw capture footage (store screenshots are extracted to store/)
+/videos/
