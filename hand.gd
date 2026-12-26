@@ -154,6 +154,10 @@ func _ready() -> void:
 				if c is CollisionShape3D:
 					_tip_shapes.append(c as CollisionShape3D)
 
+## True while the runtime is tracking this hand (palm position tracked).
+func is_tracked() -> bool:
+	return _hand_in_view(_get_hand_tracker())
+
 func _hand_in_view(ht: XRHandTracker) -> bool:
 	return ht != null and ht.has_tracking_data \
 			and _joint_flag(ht, XRHandTracker.HAND_JOINT_PALM, XRHandTracker.HAND_JOINT_FLAG_POSITION_TRACKED)

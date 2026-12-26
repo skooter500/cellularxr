@@ -1,0 +1,251 @@
+name: Build & Deploy Cellular XR
+
+# Push to internal -> Google Play internal testing track only (no Meta upload)
+# Push to alpha  -> Google Play closed testing ("Android XR" track) + Meta Horizon ALPHA channel
+# Push to beta   -> Google Play beta (open/closed testing) + Meta Horizon BETA channel
+# Push to release-> Google Play production + Meta Horizon LIVE channel
+on:
+  push:
+    branches: [internal, alpha, beta, release]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  # Bump this to match the editor version the project is built with.
+  GODOT_VERSION: "4.7.1"
+  # Godot export preset names (from export_presets.cfg).
+  ANDROID_XR_PRESET: "Android XR Play"   # produces the .aab for Google Play
+  QUEST_PRESET: "Quest"             # produces the .apk for the Meta Horizon Store
+  # Application id of the Google Play listing (must match the Play console exactly).
+  PLAY_PACKAGE_NAME: "org.tunepal.cellular"
+  # Every store upload needs a versionCode higher than the last one uploaded.
+  # Final code = VERSION_CODE_OFFSET + the workflow run number.
+  # Raise the offset if it ever drops below a code you already shipped manually.
+  VERSION_CODE_OFFSET: "1000"
+  # Release status for the Play upload. Play refuses anything but "draft"
+  # on a "draft app" (one never rolled out on any track): "Only releases with
+  # status draft may be created on draft app." Leave this as "draft" until the
+  # first release has been rolled out by hand from the Play Console, then
+  # switch it to "completed" so each upload is submitted for review and rolls
+  # out automatically once Google approves.
+  PLAY_RELEASE_STATUS: "draft"
+  # Absolute paths (GitHub does not expand ~ or $HOME inside `env:` maps).
+  RELEASE_KEYSTORE_PATH: "/home/runner/.android/release.keystore"
+  DEBUG_KEYSTORE_PATH: "/home/runner/.android/debug.keystore"
+
+jobs:
+  build-and-deploy:
+    name: Build & deploy (${{ github.ref_name }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Map branch to release channels
+        id: channels
+        run: |
+          # Play track IDs are "<form factor>:<track name>". The Android XR
+          # form factor has no default "alpha" track — its closed-testing track
+          # is the custom one named "Android XR" (Play Console -> Testing ->
+          # Closed testing), hence the space. The bare alpha/beta/internal
+          # tracks belong to the phone form factor and are not used here.
+          # "internal" is the Android XR internal-testing track; it ships to
+          # Play only — META=none skips the Meta Horizon upload.
+          case "${GITHUB_REF_NAME}" in
+            internal) PLAY="android_xr:internal";  META=none  ;;
+            alpha)   PLAY="android_xr:Android XR"; META=ALPHA ;;
+            beta)    PLAY="android_xr:beta";       META=BETA  ;;
+            release) PLAY="android_xr:production"; META=LIVE  ;;
+            *) echo "::error::Unsupported branch '${GITHUB_REF_NAME}'"; exit 1 ;;
+          esac
+          echo "play_track=${PLAY}" >> "$GITHUB_OUTPUT"
+          echo "meta_channel=${META}" >> "$GITHUB_OUTPUT"
+          echo "Branch ${GITHUB_REF_NAME} -> Play '${PLAY}', Meta '${META}'"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # The action's default is "tools platform-tools", and Google has
+          # removed the legacy "tools" package from the SDK repository, so
+          # the default fails with "Failed to find package 'tools'". The
+          # next step installs everything else the export needs.
+          packages: platform-tools
+
+      - name: Install required Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Godot ${{ env.GODOT_VERSION }}
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: false
+          include-templates: true
+
+      - name: Generate Android debug keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ ! -f "${DEBUG_KEYSTORE_PATH}" ]; then
+            keytool -genkeypair -v \
+              -keystore "${DEBUG_KEYSTORE_PATH}" \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Decode release keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "::error::Secret ANDROID_RELEASE_KEYSTORE_BASE64 is not set. See BUILD_AUTOMATION.md."
+            exit 1
+          fi
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${RELEASE_KEYSTORE_PATH}"
+          # Fail fast if the alias / password are wrong.
+          keytool -list -keystore "${RELEASE_KEYSTORE_PATH}" \
+            -alias "$RELEASE_KEY_ALIAS" -storepass "$RELEASE_KEYSTORE_PASSWORD" >/dev/null
+          echo "Release keystore decoded and validated."
+
+      - name: Configure Godot editor settings (SDK / JDK paths)
+        run: |
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "${ANDROID_SDK_ROOT}"
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/debug_keystore = "${DEBUG_KEYSTORE_PATH}"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
+      - name: Bump version code
+        run: |
+          VC=$(( VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER ))
+          echo "Using versionCode ${VC}"
+          sed -i "s#^version/code=.*#version/code=${VC}#" export_presets.cfg
+          sed -i "s#^version/name=.*#version/name=\"1.0.${GITHUB_RUN_NUMBER}\"#" export_presets.cfg
+
+      - name: Create build output folder
+        run: mkdir -p build
+
+      - name: Import project
+        run: |
+          # .import files are committed (correct UIDs), but the imported binaries under
+          # .godot/imported/ are not (gitignored output). A full --import runs to completion
+          # and regenerates them + the UID cache. Two passes: the first may exit mid-import.
+          godot --headless --import || true
+          godot --headless --import
+          
+      - name: Install Android build template
+        run: |
+          # --install-android-build-template boots the game headlessly instead of quitting
+          # (godotengine/godot#38327). Install the template manually: extract android_source.zip
+          # from the export templates into res://android/build and write the matching version file.
+          SRC="$(find "$HOME" /opt /usr/local -name android_source.zip 2>/dev/null | head -n1)"
+          if [ -z "$SRC" ]; then echo "::error::android_source.zip not found in export templates"; exit 1; fi
+          echo "Using Android build template: $SRC"
+          mkdir -p android/build
+          unzip -o -q "$SRC" -d android/build
+          touch android/build/.gdignore
+          echo "${GODOT_VERSION}.stable" > android/.build_version
+          ls android/build | head
+
+      - name: Export AAB (Google Play)
+        if: steps.channels.outputs.play_track != 'none'
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: ${{ env.DEBUG_KEYSTORE_PATH }}
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+          GODOT_ANDROID_KEYSTORE_RELEASE_PATH: ${{ env.RELEASE_KEYSTORE_PATH }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_USER: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          godot --headless --verbose \
+            --export-release "${ANDROID_XR_PRESET}" "$PWD/build/cellularxr.aab"
+          ls -lh build/cellularxr.aab
+
+      - name: Export APK (Meta Horizon / Quest)
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: ${{ env.DEBUG_KEYSTORE_PATH }}
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+          GODOT_ANDROID_KEYSTORE_RELEASE_PATH: ${{ env.RELEASE_KEYSTORE_PATH }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_USER: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          godot --headless --verbose \
+            --export-release "${QUEST_PRESET}" "$PWD/build/cellularxr.apk"
+          ls -lh build/cellularxr.apk
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cellularxr-${{ github.ref_name }}-${{ github.run_number }}
+          path: |
+            build/cellularxr.aab
+            build/cellularxr.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Deploy AAB to Google Play (${{ steps.channels.outputs.play_track }})
+        if: steps.channels.outputs.play_track != 'none'
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: ${{ env.PLAY_PACKAGE_NAME }}
+          releaseFiles: build/cellularxr.aab
+          tracks: ${{ steps.channels.outputs.play_track }}
+          status: ${{ env.PLAY_RELEASE_STATUS }}
+
+      - name: Set up ovr-platform-util
+        if: steps.channels.outputs.meta_channel != 'none'
+        # Always tolerated: this action is known to crash after downloading
+        # the binary (see the next step, which fails if the binary is missing).
+        continue-on-error: true
+        uses: buildalon/setup-ovr-platform-util@v1
+        with:
+          self-update: false  # the self-update step crashes on ovr-platform-util 208.x
+
+      - name: Expose ovr-platform-util on PATH
+        if: steps.channels.outputs.meta_channel != 'none'
+        run: |
+          # The buildalon setup action downloads the binary to RUNNER_TEMP but crashes
+          # before adding it to PATH. Bridge that gap so the upload step can find it.
+          if [ -f "$RUNNER_TEMP/ovr-platform-util" ]; then
+            chmod +x "$RUNNER_TEMP/ovr-platform-util"
+            echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+            "$RUNNER_TEMP/ovr-platform-util" version
+          else
+            echo "::error::ovr-platform-util not found in $RUNNER_TEMP"
+            ls -la "$RUNNER_TEMP" || true
+            exit 1
+          fi
+
+      - name: Deploy APK to Meta Horizon Store (${{ steps.channels.outputs.meta_channel }})
+        if: steps.channels.outputs.meta_channel != 'none'
+        # Tolerated on Play runs: the Play upload is what counts there.
+        continue-on-error: ${{ steps.channels.outputs.play_track != 'none' }}
+        uses: buildalon/upload-meta-quest-build@v1
+        with:
+          appId: ${{ secrets.META_APP_ID }}
+          appSecret: ${{ secrets.META_APP_SECRET }}
+          apkPath: build/cellularxr.apk
+          releaseChannel: ${{ steps.channels.outputs.meta_channel }}
+          ageGroup: TEENS_AND_ADULTS

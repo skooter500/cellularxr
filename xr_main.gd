@@ -36,6 +36,9 @@ const SLIDER_ARC_START := deg_to_rad(38.0)
 const SLIDER_ARC_STEP := deg_to_rad(8.5)
 const SLIDER_BASE_Y := -0.28
 const PRESET_BTN := 0.06
+const GRAB_LOST_HOLD := 8.0        # s: a grab survives the hand being out of tracking this long
+const GRAB_OPEN_RELEASE := 0.35    # s: a tracked hand must read open this long to let go
+const GRAB_RETURN_GRACE := 1.0     # s: after the hand comes back, its pinch has this long to be re-detected
 const GRAB_SMOOTH := 8.0           # higher = snappier; the cube eases toward the pinch pose
 const MOMENTARY_COOLDOWN_MS := 350
 const MAX_STEPS_PER_FRAME := 4
@@ -83,6 +86,8 @@ var _last_press := {}              # HoloButton -> msec
 # Pinch grabbing
 var _grabbers: Array[XRNode3D] = []
 var _was_pinching := {}
+var _since_resume := {}            # grabbing hand -> seconds since its pinch came back after a gap
+var _held := {}                    # grabbing hand -> {lost, open, back}: its pinch is missing; the cube is frozen meanwhile
 var _grab_offset := Transform3D()
 var _two := {}
 var audio: CAAudio
@@ -724,21 +729,67 @@ func _grab_base() -> Transform3D:
 func _update_grab(delta: float) -> void:
 	var changed := false
 	for h in hands:
-		var pinching: bool = h.visible and h.get("gesture") == "Index Pinch"
+		var tracked: bool = h.visible and (not h.has_method("is_tracked") or h.is_tracked())
+		var pinching: bool = tracked and h.get("gesture") == "Index Pinch"
+		if h in _grabbers:
+			if not pinching:
+				# The pinch dropped out: the hand left tracking (e.g. out of the
+				# cameras' view) or the gesture flickered. Hold the cube still
+				# instead of dropping it, and carry on if the pinch comes back.
+				if not _held.has(h):
+					print("grab %s: pinch missing (tracked=%s) - holding" % [h.name, tracked])
+				var st: Dictionary = _held.get(h, {"lost": 0.0, "open": 0.0, "back": INF})
+				_held[h] = st
+				var release := false
+				if not tracked:
+					st.lost += delta
+					st.open = 0.0
+					st.back = 0.0  # will count up once the hand is seen again
+					release = st.lost > GRAB_LOST_HOLD
+				else:
+					st.back += delta
+					st.open += delta
+					# Just back in view: the joints read junk for a moment and the
+					# pinch needs a few frames to register, so wait longer.
+					var fresh: bool = (st.lost > 0.0 and st.back < GRAB_RETURN_GRACE) \
+						or float(_since_resume.get(h, INF)) < GRAB_RETURN_GRACE * 1.5
+					var limit := GRAB_RETURN_GRACE if fresh else GRAB_OPEN_RELEASE
+					release = st.open > limit
+				if not release:
+					continue
+				print("grab %s: released (lost %.2f s, open %.2f s, tracked=%s)" % [h.name, st.lost, st.open, tracked])
+				_held.erase(h)
+				_since_resume.erase(h)
+				_grabbers.erase(h)
+				_corner_of.erase(h)
+				_was_pinching[h] = false
+				changed = true
+			elif _held.has(h):
+				print("grab %s: pinch back after %.2f s lost - resumed" % [h.name, float(_held[h].lost)])
+				if float(_held[h].lost) > 0.0:
+					_since_resume[h] = 0.0
+				_held.erase(h)
+				# Keep the original hold (no re-anchor): the cube glides back to
+				# where the hand now carries it, as if it was never let go.
+			else:
+				_since_resume[h] = float(_since_resume.get(h, INF)) + delta
+			continue
 		var was: bool = _was_pinching.get(h, false)
 		_was_pinching[h] = pinching
-		if pinching and not was and h not in _grabbers:
+		if pinching and not was:
 			var c := _nearest_corner(_pinch_point(h))
 			if c >= 0 or _inside_volume(_pinch_point(h)):
 				_grabbers.append(h)
 				_corner_of[h] = c
+				_was_pinching[h] = true
 				changed = true
-		elif not pinching and h in _grabbers:
-			_grabbers.erase(h)
-			_corner_of.erase(h)
-			changed = true
 	if changed:
 		_begin_grab()
+	if not _held.is_empty():
+		# A grabbing hand's pinch is missing: keep easing to the last target only.
+		if _has_target:
+			_ease_toward_target(delta)
+		return
 	if _grabbers.size() == 1 and int(_corner_of[_grabbers[0]]) >= 0:
 		# Corner drag: uniform scale about the opposite corner, so the grabbed
 		# corner follows the pinch along the cube's diagonal.

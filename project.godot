@@ -43,7 +43,6 @@ anti_aliasing/quality/msaa_3d=3
 
 openxr/reference_space=0
 openxr/foveation_level=0
-openxr/foveation_dynamic=false
 openxr/startup_alert=false
 openxr/extensions/hand_tracking=true
 openxr/extensions/hand_tracking_unobstructed_data_source=true
