@@ -5,7 +5,6 @@ When you push to one of the branches below, GitHub Actions builds the app and up
 | Branch     | Google Play track (Android XR) | Meta Horizon channel |
 |------------|--------------------------------|----------------------|
 | `internal` | internal testing               | (none: Play only)    |
-| `alpha`    | closed testing `Android XR`    | ALPHA                |
 | `beta`     | beta (open/closed testing)     | BETA                 |
 | `release`  | production                     | LIVE                 |
 
@@ -92,13 +91,13 @@ Cellular XR is a new app with its own ID and secret, so don't use skuarewave's v
 
 ```bash
 git push origin main
-for b in internal alpha beta release; do
+for b in internal beta release; do
   git branch "$b" main
   git push -u origin "$b"
 done
 ```
 
-To ship from then on, use `git push origin main:internal` (or `:alpha`, `:beta`, `:release`). You can also start a run on any branch by hand from the Actions tab, because the workflow has `workflow_dispatch`.
+To ship from then on, use `git push origin main:internal` (or `:beta`, `:release`). You can also start a run on any branch by hand from the Actions tab, because the workflow has `workflow_dispatch`.
 
 ## Tuning
 

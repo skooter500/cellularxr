@@ -1,12 +1,11 @@
 name: Build & Deploy Cellular XR
 
 # Push to internal -> Google Play internal testing track only (no Meta upload)
-# Push to alpha  -> Google Play closed testing ("Android XR" track) + Meta Horizon ALPHA channel
 # Push to beta   -> Google Play beta (open/closed testing) + Meta Horizon BETA channel
 # Push to release-> Google Play production + Meta Horizon LIVE channel
 on:
   push:
-    branches: [internal, alpha, beta, release]
+    branches: [internal, beta, release]
   workflow_dispatch:
 
 concurrency:
@@ -50,15 +49,13 @@ jobs:
         id: channels
         run: |
           # Play track IDs are "<form factor>:<track name>". The Android XR
-          # form factor has no default "alpha" track — its closed-testing track
-          # is the custom one named "Android XR" (Play Console -> Testing ->
-          # Closed testing), hence the space. The bare alpha/beta/internal
-          # tracks belong to the phone form factor and are not used here.
+          # form factor has internal, beta and production tracks; the bare
+          # (unprefixed) tracks belong to the phone form factor and are not
+          # used here.
           # "internal" is the Android XR internal-testing track; it ships to
           # Play only — META=none skips the Meta Horizon upload.
           case "${GITHUB_REF_NAME}" in
             internal) PLAY="android_xr:internal";  META=none  ;;
-            alpha)   PLAY="android_xr:Android XR"; META=ALPHA ;;
             beta)    PLAY="android_xr:beta";       META=BETA  ;;
             release) PLAY="android_xr:production"; META=LIVE  ;;
             *) echo "::error::Unsupported branch '${GITHUB_REF_NAME}'"; exit 1 ;;
