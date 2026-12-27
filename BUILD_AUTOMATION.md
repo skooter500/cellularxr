@@ -81,7 +81,7 @@ Cellular XR is a new app with its own ID and secret, so don't use skuarewave's v
 - **Google Play:**
   - Create the app in the Play Console and add the Android XR form factor.
   - Upload the first `.aab` by hand. The action can only upload to an app that already has one.
-  - The workflow uploads releases as `draft`, because Play refuses anything else until a release has been rolled out. Once you've rolled out the first release from the Console, set `PLAY_RELEASE_STATUS` in the workflow to `completed`. From then on, approved uploads go out automatically.
+  - Play refuses anything but `draft` until a release has been rolled out, so roll out the first release by hand from the Console. The workflow sets `PLAY_RELEASE_STATUS` to `completed`, so after that each upload is submitted for review and goes out automatically once approved.
 - **Meta Horizon:** create the app in the developer dashboard and complete the data-use (privacy) questionnaire. Uploads to a release channel are refused until then.
 - **Privacy policy:** both stores ask for a URL. `PRIVACY.md` in this repo has the text. Host it at a public address, for example GitHub Pages or the raw file on GitHub.
 - **Age group:** the Meta upload is set to `TEENS_AND_ADULTS`. If your rating is different, change `ageGroup` in the workflow (`MIXED_AGES` or `CHILDREN`).
