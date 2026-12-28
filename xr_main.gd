@@ -520,6 +520,8 @@ func _build_ui() -> void:
 # ---------------------------------------------------------------- help console
 
 # Short lines, "---------" between sections, like skuarewave's console.
+# ASCII art: "#" live, "~" empty. The console font isn't monospaced, but
+# those two are the same width in it ("." is much narrower), so grids line up.
 # One entry per line (join, not backslash continuation).
 const HELP_LINES := [
 	"Cellular XR",
@@ -564,23 +566,25 @@ const HELP_LINES := [
 	"    alive = n == 3",
 	"---------",
 	"BLOCK: never changes",
-	"  ....",
-	"  .##.",
-	"  .##.",
-	"  ....",
+	"  ~~~~",
+	"  ~##~",
+	"  ~##~",
+	"  ~~~~",
 	"---------",
 	"BLINKER: flips every step",
-	"  .....        .....",
-	"  ..#..        .....",
-	"  ..#..   ->   .###.",
-	"  ..#..        .....",
-	"  .....        .....",
+	"  now        next",
+	"  ~~~~~     ~~~~~",
+	"  ~~#~~     ~~~~~",
+	"  ~~#~~     ~###~",
+	"  ~~#~~     ~~~~~",
+	"  ~~~~~     ~~~~~",
 	"---------",
 	"GLIDER: walks across the grid",
-	"  .#...        .....",
-	"  ..#..        #.#..",
-	"  ###..   ->   .##..",
-	"  .....        .#...",
+	"  now        next",
+	"  ~#~~~     ~~~~~",
+	"  ~~#~~     #~#~~",
+	"  ###~~     ~##~~",
+	"  ~~~~~     ~#~~~",
 	"---------",
 	"CELLULAR XR IN 3D",
 	"Every cell has 26 neighbours",
@@ -613,7 +617,7 @@ const HELP_LINES := [
 ]
 const HELP_LINES_SHOWN := 22       # the console scrolls: only the newest lines show
 const HELP_LOOP_PAUSE := 6.0       # s on the last page before it types from the top again
-const CONSOLE_FONT := preload("res://fonts/PixelOperatorMono8.ttf")   # monospaced pixel font (CC0), so the ASCII art lines up
+const CONSOLE_FONT := preload("res://fonts/Minecraft.ttf")   # skuarewave's console font
 const HELP_FONT_SIZE := 44
 const HELP_WIDTH := 0.8            # m: the console's line width
 const HELP_HEIGHT := 0.56          # m: how tall HELP_LINES_SHOWN lines run (for pinching it)
