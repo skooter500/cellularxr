@@ -15,6 +15,9 @@ layout(set = 0, binding = 2, r32f) uniform image3D trail_img;
 // The renderer's ray march skips empty blocks in a single step.
 layout(set = 0, binding = 3, r32f) uniform writeonly image3D occ_img;
 #define BRICK 4
+// Trails fainter than this don't draw (TRAIL_MIN in volume.gdshader), so
+// they don't keep a block occupied either.
+#define TRAIL_MIN 0.04
 // Simulation statistics for the sound engine, read back asynchronously:
 // [0] births, [1] deaths (accumulated over steps until the CPU reads them),
 // [2] alive, [3] dying, [4..6] sum of alive cell x/y/z (rewritten every frame by mode 4).
@@ -139,7 +142,7 @@ void main() {
 				} else {
 					dying++;
 				}
-			} else if (occ == 0.0 && imageLoad(trail_img, c).r > 0.01) {
+			} else if (occ == 0.0 && imageLoad(trail_img, c).r > TRAIL_MIN) {
 				occ = 1.0;
 			}
 		}

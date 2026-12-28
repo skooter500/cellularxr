@@ -158,6 +158,39 @@ func _ready() -> void:
 func is_tracked() -> bool:
 	return _hand_in_view(_get_hand_tracker())
 
+
+## True while a pinch is still on but the fingertips have read open for at
+## least `sec`: the hand is letting go and `gesture` drops once the
+## GEO_OFF_SEC debounce runs out. Lets a grab stop the moment the fingers
+## part instead of carrying on through the debounce.
+func is_opening(sec := 0.04) -> bool:
+	return gesture != "" and _open_for >= sec
+
+
+## Thumb-to-index fingertip gap in mm, or -1 when the tips can't be read.
+func tip_gap_mm() -> float:
+	return _tip_distance_mm(_get_hand_tracker())
+
+
+## World-space midpoint of the thumb and index fingertips: where a pinch
+## actually is. Unlike the index tip it barely moves as the fingers open,
+## so a held object doesn't get dragged by the release. `fallback` when
+## the tips can't be read.
+func pinch_midpoint(fallback: Vector3) -> Vector3:
+	var ht := _get_hand_tracker()
+	if ht == null:
+		return fallback
+	var valid := XRHandTracker.HAND_JOINT_FLAG_POSITION_VALID
+	if not _joint_flag(ht, XRHandTracker.HAND_JOINT_THUMB_TIP, valid) \
+			or not _joint_flag(ht, XRHandTracker.HAND_JOINT_INDEX_FINGER_TIP, valid):
+		return fallback
+	var origin := get_parent() as XROrigin3D
+	if origin == null:
+		return fallback
+	var mid := (ht.get_hand_joint_transform(XRHandTracker.HAND_JOINT_THUMB_TIP).origin
+			+ ht.get_hand_joint_transform(XRHandTracker.HAND_JOINT_INDEX_FINGER_TIP).origin) * 0.5
+	return origin.global_transform * mid
+
 func _hand_in_view(ht: XRHandTracker) -> bool:
 	return ht != null and ht.has_tracking_data \
 			and _joint_flag(ht, XRHandTracker.HAND_JOINT_PALM, XRHandTracker.HAND_JOINT_FLAG_POSITION_TRACKED)

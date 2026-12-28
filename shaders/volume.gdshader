@@ -13,6 +13,11 @@ uniform bool trails_on = false;
 uniform sampler3D occupancy : filter_nearest, repeat_disable;
 uniform bool use_occupancy = false;
 uniform float trail_glow = 1.15;
+// Trail cells fainter than this are skipped (and left out of the occupancy
+// map, so the ray can jump their blocks). Must match TRAIL_MIN in ca_step.glsl.
+const float TRAIL_MIN = 0.04;
+// A ray whose trail glow is this opaque stops: what lies behind barely shows.
+const float TRAIL_OPAQUE = 0.95;
 uniform int grid_size = 64;
 uniform int states = 5;
 uniform bool show_dying = true;
@@ -127,13 +132,16 @@ bool march(vec3 pos, vec3 dir, ivec3 start, int max_steps, inout vec3 nrm, out f
 		}
 		if (collect) {
 			float tr = texelFetch(trails, cell, 0).r;
-			if (tr > 0.01) {
+			if (tr > TRAIL_MIN) {
 				// Trail cube: nearly solid when fresh, holding up, fading at the
 				// end (1-(1-tr)^2). Glow raises both its opacity and brightness.
 				float k = 1.0 - (1.0 - tr) * (1.0 - tr);
 				float a = clamp(k * (0.25 + 0.72 * trail_strength), 0.0, 0.97);
 				vec3 col = cell_color(cell, 1.0) * (0.5 + trail_glow * trail_strength);
 				ghost(cell, pos, dir, t, nrm, a, col, acc);
+				if (acc.a >= TRAIL_OPAQUE) {
+					return false;   // glow is effectively solid: stop marching
+				}
 			}
 		}
 		if (side.x < side.y && side.x < side.z) {

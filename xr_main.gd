@@ -24,8 +24,9 @@ const HAND_MAT := preload("res://examples/bge/trans.tres")
 const LEFT_HAND := preload("res://addons/hand_pose_detector/hands/LeftHandHumanoid.gltf")
 const RIGHT_HAND := preload("res://addons/hand_pose_detector/hands/RightHandHumanoid.gltf")
 
-const GRID_SIZES := [32, 48, 64, 80, 96]
-const PANEL_DISTANCE := 1.05       # rig origin in front of the head (m): the player stands 0.5 m back from the layout's head point
+const GRID_SIZES := [32, 48, 64, 80, 96, 112]
+const PANEL_DISTANCE := 1.65       # rig origin in front of the head (m): the player stands 1.1 m back from the layout's head point
+const PANEL_HEIGHT := 0.04         # rig origin height relative to the head (m): the camera script's default (-0.16) + 0.2
 const HEAD := Vector3(0, 0.16, 0.55)  # the layout's head point in rig space: panels face it, sliders arc around it
 const BTN := 0.045                 # transport button cube size (m)
 const BIT := 0.052                 # rule-grid button cube size (m)
@@ -39,7 +40,15 @@ const PRESET_BTN := 0.06
 const GRAB_LOST_HOLD := 8.0        # s: a grab survives the hand being out of tracking this long
 const GRAB_OPEN_RELEASE := 0.35    # s: a tracked hand must read open this long to let go
 const GRAB_RETURN_GRACE := 1.0     # s: after the hand comes back, its pinch has this long to be re-detected
-const GRAB_SMOOTH := 8.0           # higher = snappier; the cube eases toward the pinch pose
+const GRAB_OPEN_MM := 9.0          # mm: fingertips this much wider than their tightest during a grab = letting go
+const GRAB_GAP_RECOVER := 15.0     # mm/s: how fast that tightest gap drifts back up (filters misreads)
+const GRAB_OPEN_SPEED := 60.0      # mm/s: the gap must be widening this fast to count as letting go
+const GRAB_SETTLE_SPEED := 20.0    # mm/s: slower than this the fingers are holding still
+const GRAB_SETTLE_SEC := 0.25      # s: held still this long with the pinch on = still pinching
+const WORLD_LOST_HOLD := 3.0       # s: a world drag survives the hand leaving tracking this long
+const GRAB_SMOOTH := 8.0
+const WORLD_COAST_TAU := 0.12     # s: how quickly the layout glides to a stop after a world drag lets go
+const WORLD_SMOOTH := 14.0         # world drag easing: higher = tighter to the hand, lower = less jitter           # higher = snappier; the cube eases toward the pinch pose
 const MOMENTARY_COOLDOWN_MS := 350
 const MAX_STEPS_PER_FRAME := 4
 const MIN_SIZE := 0.1
@@ -87,7 +96,15 @@ var _last_press := {}              # HoloButton -> msec
 var _grabbers: Array[XRNode3D] = []
 var _was_pinching := {}
 var _since_resume := {}            # grabbing hand -> seconds since its pinch came back after a gap
-var _held := {}                    # grabbing hand -> {lost, open, back}: its pinch is missing; the cube is frozen meanwhile
+var _grab_gap := {}                # grabbing hand -> tightest fingertip gap (mm) during the grab
+var _held := {}
+var _world_hands: Array = []       # hands pinching in free space: they drag the whole layout
+var _world_seen := {}              # world-drag hand -> seconds in view since it was last lost
+var _world_pause := {}             # world-drag hand -> {open, lost}: its pinch is missing, the drag holds
+var _world_from := Transform3D()
+var _world_vel := Vector3.ZERO     # m/s: the layout's motion while dragged (for the glide on release)
+var _world_yaw_vel := 0.0          # rad/s: its turn rate likewise
+var _world_pivot := Vector3.ZERO   # the world-drag anchor point the glide turns about   # rig pose relative to the world-drag anchor when it began                    # grabbing hand -> {lost, open, back}: its pinch is missing; the cube is frozen meanwhile
 var _grab_offset := Transform3D()
 var _two := {}
 var audio: CAAudio
@@ -149,6 +166,7 @@ func _setup_xr_rig() -> void:
 	camera.near = 0.01
 	camera.set("spawn_in_front", rig)
 	camera.set("distance_in_front", -PANEL_DISTANCE)
+	camera.set("height_offset", PANEL_HEIGHT)
 	origin.add_child(camera)
 	for side in ["left", "right"]:
 		var h := _make_hand(side)
@@ -229,7 +247,7 @@ func _on_session_begun() -> void:
 func _build_volume() -> void:
 	vol_root = Node3D.new()
 	vol_root.name = "volume"
-	vol_root.position = Vector3(0, 0.14, -0.3)
+	vol_root.position = Vector3(0, 0.14, -0.6)
 	vol_root.scale = Vector3.ONE * 0.4
 	rig.add_child(vol_root)
 
@@ -320,12 +338,16 @@ func _label(parent: Node3D, text: String, pos: Vector3, font_size := 28) -> Labe
 
 
 func _button(parent: Node3D, bname: String, text: String, pos: Vector3, hue: float,
-		toggle: bool, cb: Callable, size := BTN, text_on_face := false) -> HoloButton:
+		toggle: bool, cb: Callable, size := BTN, text_on_face := false, vivid := false) -> HoloButton:
 	var b: HoloButton = BUTTON.instantiate()
 	b.name = bname
 	b.use_random_colors = false
-	b.out_color = Color.from_hsv(hue, 0.85, 1.0, 0.12 if text_on_face else 0.3)
-	b.in_color = Color.from_hsv(hue, 0.55, 1.0, 0.85)
+	if vivid:   # fully saturated and more opaque, both off and on
+		b.out_color = Color.from_hsv(hue, 1.0, 1.0, 0.5)
+		b.in_color = Color.from_hsv(hue, 0.8, 1.0, 1.0)
+	else:
+		b.out_color = Color.from_hsv(hue, 0.85, 1.0, 0.12 if text_on_face else 0.3)
+		b.in_color = Color.from_hsv(hue, 0.55, 1.0, 0.85)
 	b.btype = HoloButton.BType.TOGGLE if toggle else HoloButton.BType.IN_OUT
 	b.position = pos
 	b.scale = Vector3.ONE * (size / 0.06)
@@ -421,18 +443,20 @@ func _build_ui() -> void:
 	_set_toggle(_buttons["spin"], true)
 	_set_toggle(_buttons["sound"], true)
 
-	# --- Left: rule editor (survive / birth neighbour counts)
-	var l := _panel("rules", Vector3(-0.6, -0.02, 0.3))
-	_label(l, "Survive", Vector3(0, 0.36, 0), 64)
-	_label(l, "Birth", Vector3(0, 0.07, 0), 64)
+	# --- Below the transport: rule editor (survive / birth neighbour counts)
+	# on a tilted desk, shifted down so its top row clears the transport.
+	var l := _panel("rules", Vector3(0, -0.46, 0.22), true)
+	var ry := -0.1
+	_label(l, "Survive", Vector3(0, 0.36 + ry, 0), 64)
+	_label(l, "Birth", Vector3(0, 0.07 + ry, 0), 64)
 	for n in 27:
 		var col := n % 9
 		var row := n / 9
 		var x := (col - 4) * BIT_PITCH
 		var nn := n
-		_survive_buttons.append(_button(l, "survive_%d" % n, str(n), Vector3(x, 0.30 - row * BIT_PITCH, 0),
+		_survive_buttons.append(_button(l, "survive_%d" % n, str(n), Vector3(x, 0.30 + ry - row * BIT_PITCH, 0),
 			0.32, true, func(b): _on_bit(true, nn, _is_on(b)), BIT, true))
-		_birth_buttons.append(_button(l, "birth_%d" % n, str(n), Vector3(x, 0.01 - row * BIT_PITCH, 0),
+		_birth_buttons.append(_button(l, "birth_%d" % n, str(n), Vector3(x, 0.01 + ry - row * BIT_PITCH, 0),
 			0.58, true, func(b): _on_bit(false, nn, _is_on(b)), BIT, true))
 
 	# --- Right: sliders
@@ -462,15 +486,15 @@ func _build_ui() -> void:
 	_slider(_arc_slot(9), "Volume", Vector3.ZERO, 0.0, 1.0, audio.level, false, 0.2,
 		func(v): audio.level = v)
 
-	# --- Below the transport: presets on a tilted desk
-	var pp := _panel("presets", Vector3(0, -0.46, 0.22), true)
+	# --- Left: presets
+	var pp := _panel("presets", Vector3(-0.6, -0.22, 0.3))
 	var cols := 3
 	for i in CARules.PRESETS.size():
 		var idx := i
 		var x := (i % cols - 1) * 0.25 - 0.08
-		var y := 0.24 - (i / cols) * 0.08
+		var y := 0.34 - (i / cols) * 0.08
 		var b := _button(pp, "preset_%d" % i, "", Vector3(x, y, 0), float(i) / CARules.PRESETS.size(),
-			true, func(_b): _apply_preset(idx), PRESET_BTN, true)
+			true, func(_b): _apply_preset(idx), PRESET_BTN, true, true)
 		var pl := _label(pp, CARules.PRESETS[i].name, Vector3(x + PRESET_BTN * 0.5 + 0.012, y, 0), 40)
 		pl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 		_preset_buttons.append(b)
@@ -552,7 +576,7 @@ func _update_paint() -> void:
 	var r := maxf(0.8, BRUSH_RADIUS_M / (vol_root.scale.x / n))
 	for h in hands:
 		var ok: bool = h.visible and h not in _grabbers and h.get("gesture") != "Index Pinch"
-		var local := inv * _pinch_point(h)
+		var local := inv * (_tips[h] as Node3D).global_position   # paint with the index tip
 		if ok and absf(local.x) <= 0.5 and absf(local.y) <= 0.5 and absf(local.z) <= 0.5:
 			var c := (local + Vector3.ONE * 0.5) * n
 			var prev: Vector3 = _last_paint.get(h, c)
@@ -588,7 +612,10 @@ func _apply_preset(i: int) -> void:
 	var r := CARules.parse_rule(p.rule)
 	sim.survive_mask = r.survive
 	sim.birth_mask = r.birth
-	sim.seed_shape = p.shape   # radius and density stay as the sliders set them
+	sim.seed_shape = p.shape   # radius and density stay as the sliders set them,
+	if sim.density < float(p.get("min_d", 0.0)):   # unless the rule needs denser
+		sim.density = p.min_d
+		_sliders["Density"].set_value(p.min_d)
 	_sliders["States"].set_value(r.states)
 	_set_states(r.states)
 	_set_neighbourhood(r.neighborhood)
@@ -662,6 +689,7 @@ func _process(delta: float) -> void:
 
 	audio.update_from(sim, steps_per_second, trail_seconds, running)
 	_update_grab(delta)
+	_update_world_drag(delta)
 	_update_handles()
 	if auto_spin and not _has_target:
 		vol_root.rotate_object_local(Vector3.UP, spin_speed * delta)
@@ -678,7 +706,8 @@ func _process(delta: float) -> void:
 # ---------------------------------------------------------------- pinch grab
 
 func _pinch_point(h: XRNode3D) -> Vector3:
-	return (_tips[h] as Node3D).global_position
+	var tip := (_tips[h] as Node3D).global_position
+	return h.pinch_midpoint(tip) if h.has_method("pinch_midpoint") else tip
 
 
 func _hand_pose(h: XRNode3D) -> Transform3D:
@@ -728,10 +757,27 @@ func _grab_base() -> Transform3D:
 
 func _update_grab(delta: float) -> void:
 	var changed := false
+	var freeze := false   # a grabbing hand's fingers are opening: hold the cube still
 	for h in hands:
 		var tracked: bool = h.visible and (not h.has_method("is_tracked") or h.is_tracked())
 		var pinching: bool = tracked and h.get("gesture") == "Index Pinch"
 		if h in _grabbers:
+			# Fingers snapping open: freeze the cube at once. Let go as soon as
+			# the pinch itself is off (no extra wait), so the other hand can
+			# take over; if the fingers turn out to be still pinched (a fast
+			# turn of the hand makes the tips read jumpy), carry on. Not just
+			# after the hand came back into view: its joints read junk then.
+			var settling: bool = (_held.has(h) and float(_held[h].lost) > 0.0) \
+				or float(_since_resume.get(h, INF)) < GRAB_RETURN_GRACE * 1.5
+			var lg: bool = tracked and _letting_go(h, delta) and not settling
+			if lg and not pinching:
+				print("grab %s: released (fingers opened)" % h.name)
+				_release_cube(h)
+				changed = true
+				continue
+			if lg:
+				freeze = true
+				continue
 			if not pinching:
 				# The pinch dropped out: the hand left tracking (e.g. out of the
 				# cameras' view) or the gesture flickered. Hold the cube still
@@ -758,10 +804,9 @@ func _update_grab(delta: float) -> void:
 				if not release:
 					continue
 				print("grab %s: released (lost %.2f s, open %.2f s, tracked=%s)" % [h.name, st.lost, st.open, tracked])
-				_held.erase(h)
-				_since_resume.erase(h)
-				_grabbers.erase(h)
-				_corner_of.erase(h)
+				if tracked:
+					_has_target = false   # let go: stop where it is, no glide
+				_release_cube(h)
 				_was_pinching[h] = false
 				changed = true
 			elif _held.has(h):
@@ -777,17 +822,38 @@ func _update_grab(delta: float) -> void:
 		var was: bool = _was_pinching.get(h, false)
 		_was_pinching[h] = pinching
 		if pinching and not was:
+			# A new pinch takes over from a hand that is letting go.
+			if _drop_stale_holds():
+				changed = true
 			var c := _nearest_corner(_pinch_point(h))
 			if c >= 0 or _inside_volume(_pinch_point(h)):
+				if h in _world_hands:
+					_world_hands.erase(h)
+					_world_pause.erase(h)
+					_begin_world_drag()
 				_grabbers.append(h)
+				_grab_gap.erase(h)
 				_corner_of[h] = c
 				_was_pinching[h] = true
 				changed = true
+			elif _grabbers.is_empty() and h not in _world_hands:
+				_world_hands.append(h)
+				_grab_gap.erase(h)
+				_begin_world_drag()
 	if changed:
 		_begin_grab()
+	if freeze:
+		_has_target = false
+		return
 	if not _held.is_empty():
-		# A grabbing hand's pinch is missing: keep easing to the last target only.
-		if _has_target:
+		# A grabbing hand's pinch is missing. Out of view: keep easing to the
+		# last target. In view but open: it is letting go, so stop dead.
+		var opening := false
+		for h in _held:
+			opening = opening or float(_held[h].open) > 0.0
+		if opening:
+			_has_target = false
+		elif _has_target:
 			_ease_toward_target(delta)
 		return
 	if _grabbers.size() == 1 and int(_corner_of[_grabbers[0]]) >= 0:
@@ -818,6 +884,196 @@ func _update_grab(delta: float) -> void:
 		_has_target = true
 	if _has_target:
 		_ease_toward_target(delta)
+
+
+func _release_cube(h: XRNode3D) -> void:
+	_has_target = false   # stop where it is, no glide
+	_held.erase(h)
+	_since_resume.erase(h)
+	_grabbers.erase(h)
+	_grab_gap.erase(h)
+	_corner_of.erase(h)
+
+
+func _latched(h: XRNode3D) -> bool:
+	return bool((_grab_gap.get(h, {}) as Dictionary).get("latched", false))
+
+
+## Lets go of cube grabs whose fingers are opening and world drags that are
+## paused, so a fresh pinch by the other hand starts clean. True if any.
+func _drop_stale_holds() -> bool:
+	var any := false
+	for g in _grabbers.duplicate():
+		if _latched(g):
+			print("grab %s: released (other hand took over)" % g.name)
+			_release_cube(g)
+			any = true
+	for w in _world_hands.duplicate():
+		if _world_pause.has(w) or _latched(w):
+			print("world drag %s: released (other hand took over)" % w.name)
+			_world_hands.erase(w)
+			_world_pause.erase(w)
+			_grab_gap.erase(w)
+			_begin_world_drag()
+	return any
+
+
+## True once a pinching hand's fingers start to part, before the pinch itself
+## is off (its debounce, ~0.3 s, and the tips must part 30 mm on the Aura).
+## Letting go = the fingertip gap is GRAB_OPEN_MM wider than its tightest
+## during this grab AND widening faster than GRAB_OPEN_SPEED: a release
+## snaps open, while a held pinch that relaxes after a hard squeeze drifts
+## slowly (that alone used to freeze drags mid-pinch). Once tripped it holds
+## until the fingers close again, or settle (barely moving for
+## GRAB_SETTLE_SEC) with the pinch still on. State per hand in _grab_gap.
+func _letting_go(h: XRNode3D, delta: float) -> bool:
+	var opening: bool = h.has_method("is_opening") and h.is_opening()
+	if not h.has_method("tip_gap_mm"):
+		return opening
+	var gap: float = h.tip_gap_mm()
+	var st: Dictionary = _grab_gap.get(h, {})
+	if gap < 0.0:
+		return opening or bool(st.get("latched", false))
+	var frame := Engine.get_process_frames()
+	if st.is_empty():
+		st = {"tight": gap, "prev": gap, "vel": 0.0, "latched": false, "still": 0.0, "frame": frame}
+		_grab_gap[h] = st
+	if int(st.frame) != frame - 1:
+		st.prev = gap   # missed frames (hand out of view, tips unreadable): no speed from the gap
+		st.vel = 0.0
+	st.frame = frame
+	var raw := (gap - float(st.prev)) / maxf(delta, 1e-3)
+	st.prev = gap
+	st.vel = lerpf(float(st.vel), raw, 0.5)
+	if st.latched:
+		st.still = float(st.still) + delta if absf(st.vel) < GRAB_SETTLE_SPEED else 0.0
+		if gap <= float(st.tight) + GRAB_OPEN_MM or st.still > GRAB_SETTLE_SEC:
+			st.latched = false   # closed again, or settled into a looser pinch
+			st.tight = gap
+	else:
+		# The tightest gap also creeps back up, so one low misread of the
+		# joints can't leave the pinch looking wide for the rest of the grab.
+		st.tight = minf(float(st.tight) + GRAB_GAP_RECOVER * delta, gap)
+		if gap > float(st.tight) + GRAB_OPEN_MM and st.vel > GRAB_OPEN_SPEED:
+			st.latched = true
+			st.still = 0.0
+	return opening or st.latched
+
+
+# ---------------------------------------------------------------- world drag
+# A pinch in free space (not on the cube) grabs the whole experience: one
+# hand moves it and turns it about the pinch as the hand turns, two hands
+# move it with their midpoint and turn it with the line between them. Only
+# yaw: the layout stays level.
+
+## Pinch point and yaw of the hands dragging the world, as a level transform.
+func _world_anchor() -> Transform3D:
+	if _world_hands.size() >= 2:
+		var a := _pinch_point(_world_hands[0])
+		var b := _pinch_point(_world_hands[1])
+		var v := b - a
+		return Transform3D(Basis(Vector3.UP, atan2(v.x, v.z)), (a + b) * 0.5)
+	var h: XRNode3D = _world_hands[0]
+	var f := -h.global_basis.z
+	return Transform3D(Basis(Vector3.UP, atan2(-f.x, -f.z)), _pinch_point(h))
+
+
+func _begin_world_drag() -> void:
+	if _world_hands.is_empty():
+		return
+	_world_from = _world_anchor().affine_inverse() * rig.global_transform
+
+
+func _update_world_drag(delta: float) -> void:
+	# A hand whose pinch drops out (tracking loss, a flicker, fingers that
+	# read open for a moment) pauses the drag rather than ending it: the
+	# layout holds still and, if the pinch comes back, carries on from
+	# where the hand is then (re-anchored, so nothing jumps). The drag ends
+	# once the pinch has been off GRAB_OPEN_RELEASE with the hand in view,
+	# or the hand has been out of tracking WORLD_LOST_HOLD.
+	var changed := false
+	for h in _world_hands.duplicate():
+		var tracked: bool = h.visible and (not h.has_method("is_tracked") or h.is_tracked())
+		var pinching: bool = tracked and h.get("gesture") == "Index Pinch"
+		# Seconds in view since the hand was last lost: just after it comes
+		# back its joints read junk, so the fingers-opening test waits.
+		var seen: float = 0.0 if not tracked else float(_world_seen.get(h, INF)) + delta
+		_world_seen[h] = seen
+		var lg: bool = tracked and _letting_go(h, delta) and seen > GRAB_RETURN_GRACE
+		if lg and not pinching:
+			# Fingers opened and the pinch is off: let go now (no extra wait).
+			print("world drag %s: released (fingers opened)" % h.name)
+			_world_hands.erase(h)
+			_world_pause.erase(h)
+			_grab_gap.erase(h)
+			changed = true
+			continue
+		# Fingers opening but the pinch still on: hold still for now; a fast
+		# turn of the hand makes the tips read jumpy, so it may carry on.
+		var active: bool = pinching and not lg
+		var st: Dictionary = _world_pause.get(h, {"open": 0.0, "lost": 0.0})
+		if active:
+			if _world_pause.has(h):
+				print("world drag %s: resumed after %.2f s open, %.2f s lost" % [h.name, st.open, st.lost])
+				_world_pause.erase(h)
+				changed = true   # re-anchor on the hand's current pose
+			continue
+		if not _world_pause.has(h):
+			print("world drag %s: paused (tracked=%s pinching=%s)" % [h.name, tracked, pinching])
+		_world_pause[h] = st
+		if not tracked:
+			st.lost += delta
+		elif not pinching:
+			st.open += delta
+		if st.open > GRAB_OPEN_RELEASE or st.lost > WORLD_LOST_HOLD:
+			print("world drag %s: released" % h.name)
+			_world_hands.erase(h)
+			_world_pause.erase(h)
+			_grab_gap.erase(h)
+			changed = true
+	if changed:
+		_begin_world_drag()
+	if _world_hands.is_empty() or not _world_pause.is_empty():
+		_world_coast(delta)   # nothing dragging, or a dragging hand is paused
+		return
+	var anchor := _world_anchor()
+	var target := anchor * _world_from
+	var cur := rig.global_transform
+	var k := 1.0 - exp(-WORLD_SMOOTH * delta)
+	var q := cur.basis.get_rotation_quaternion().slerp(target.basis.get_rotation_quaternion(), k)
+	var next := Transform3D(Basis(q), cur.origin.lerp(target.origin, k))
+	rig.global_transform = next
+	# Track how fast the layout is moving and turning (smoothed over ~50 ms)
+	# so that letting go glides it to a stop instead of halting dead.
+	var dt := maxf(delta, 1e-4)
+	var kv := 1.0 - exp(-dt / 0.05)
+	var dyaw := wrapf(next.basis.get_euler().y - cur.basis.get_euler().y, -PI, PI)
+	_world_vel = _world_vel.lerp((next.origin - cur.origin) / dt, kv)
+	_world_yaw_vel = lerpf(_world_yaw_vel, dyaw / dt, kv)
+	_world_pivot = anchor.origin
+
+
+## After a world drag lets go (or pauses), the layout carries on with the
+## drag's last motion and eases to a stop over ~WORLD_COAST_TAU, turning
+## about the point the hands were holding. Gone in a fraction of a second,
+## so placement stays where the hand left it, give or take a few cm.
+func _world_coast(delta: float) -> void:
+	if not _grabbers.is_empty():
+		_world_vel = Vector3.ZERO   # the cube is being held: don't move it from under the hand
+		_world_yaw_vel = 0.0
+		return
+	if _world_vel.length() < 0.003 and absf(_world_yaw_vel) < 0.01:
+		_world_vel = Vector3.ZERO
+		_world_yaw_vel = 0.0
+		return
+	var turn := Transform3D(Basis(Vector3.UP, _world_yaw_vel * delta), Vector3.ZERO)
+	var about := Transform3D(Basis(), _world_pivot) * turn * Transform3D(Basis(), -_world_pivot)
+	var step := _world_vel * delta
+	rig.global_transform = Transform3D(Basis(), step) * about * rig.global_transform
+	_world_pivot += step
+	var decay := exp(-delta / WORLD_COAST_TAU)
+	_world_vel *= decay
+	_world_yaw_vel *= decay
 
 
 ## Moves, turns and scales the cube a frame-rate-independent fraction of the

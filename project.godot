@@ -37,7 +37,7 @@ theme/custom_font="res://fonts/Data70K.ttf"
 [rendering]
 
 textures/vram_compression/import_etc2_astc=true
-anti_aliasing/quality/msaa_3d=3
+anti_aliasing/quality/msaa_3d=2
 
 [xr]
 

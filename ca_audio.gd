@@ -216,32 +216,62 @@ func _process(delta: float) -> void:
 	var moore := _moore
 	var dl_n := _dl.size()
 	var dr_n := _dr.size()
+	# Locals instead of members in the per-sample loop: GDScript reads them
+	# faster, and this loop is most of the app's script time.
+	var ph0 := _ph[0]
+	var ph1 := _ph[1]
+	var ph2 := _ph[2]
+	var ph3 := _ph[3]
+	var st0 := steps[0]
+	var st1 := steps[1]
+	var st2 := steps[2]
+	var st3 := steps[3]
+	var lfo := _lfo
+	var lp1 := _lp1
+	var lp2 := _lp2
+	var nlp := _nlp
+	var noise_amp := _noise_amp
+	var il := _di % dl_n
+	var ir := _di % dr_n
+	# Only the grains still sounding are mixed (most slots are silent).
+	var live := PackedInt32Array()
+	for k in MAX_GRAINS:
+		if _g_amp[k] > 0.0005:
+			live.append(k)
 	var buf := PackedVector2Array()
 	buf.resize(n)
 	var a := amp0
 	for i in n:
 		# Drone: four voices of the chord, filtered.
-		var s := 0.0
-		for v in 4:
-			var ph := fmod(_ph[v] + steps[v], TAU)
-			_ph[v] = ph
-			var w := sin(ph)
-			if moore:
-				w = w + 0.3 * w * w * w + 0.2 * sin(ph * 2.0)
-			s += w
-		_lfo += lfo_step
-		var trem := 0.85 + 0.15 * sin(_lfo)
-		_lp1 += g * (s - _lp1)
-		_lp2 += g * (_lp1 - _lp2)
-		var drone := _lp2 * a * trem * 0.4
+		ph0 += st0
+		if ph0 >= TAU: ph0 -= TAU
+		ph1 += st1
+		if ph1 >= TAU: ph1 -= TAU
+		ph2 += st2
+		if ph2 >= TAU: ph2 -= TAU
+		ph3 += st3
+		if ph3 >= TAU: ph3 -= TAU
+		var w0 := sin(ph0)
+		var w1 := sin(ph1)
+		var w2 := sin(ph2)
+		var w3 := sin(ph3)
+		var s := w0 + w1 + w2 + w3
+		if moore:
+			s += 0.3 * (w0 * w0 * w0 + w1 * w1 * w1 + w2 * w2 * w2 + w3 * w3 * w3) \
+				+ 0.2 * (sin(ph0 * 2.0) + sin(ph1 * 2.0) + sin(ph2 * 2.0) + sin(ph3 * 2.0))
+		lfo += lfo_step
+		var trem := 0.85 + 0.15 * sin(lfo)
+		lp1 += g * (s - lp1)
+		lp2 += g * (lp1 - lp2)
+		var drone := lp2 * a * trem * 0.4
 		a += amp_step
 		# Breath noise from dying cells.
-		_nlp += ng * (randf() * 2.0 - 1.0 - _nlp)
-		var noise := _nlp * _noise_amp
+		nlp += ng * (randf() * 2.0 - 1.0 - nlp)
+		var noise := nlp * noise_amp
 		var l := drone + noise
 		var r := drone + noise
 		# Notes.
-		for k in MAX_GRAINS:
+		for k in live:
 			var ga := _g_amp[k]
 			if ga > 0.0005:
 				var gp := _g_ph[k] + _g_step[k]
@@ -252,17 +282,27 @@ func _process(delta: float) -> void:
 				l += gs * (1.0 - pan) * 0.5
 				r += gs * (1.0 + pan) * 0.5
 		# Echo, ping-ponged.
-		var el := _dl[_di % dl_n]
-		var er := _dr[_di % dr_n]
-		_dl[_di % dl_n] = l + er * fb
-		_dr[_di % dr_n] = r + el * fb
-		_di += 1
+		var el := _dl[il]
+		var er := _dr[ir]
+		_dl[il] = l + er * fb
+		_dr[ir] = r + el * fb
+		il += 1
+		if il == dl_n: il = 0
+		ir += 1
+		if ir == dr_n: ir = 0
 		l += el * 0.35
 		r += er * 0.35
 		buf[i] = Vector2(l / (1.0 + absf(l)), r / (1.0 + absf(r)))
 	_amp = a
-	_lfo = fmod(_lfo, TAU)
-	_di %= dl_n * dr_n
+	_ph[0] = ph0
+	_ph[1] = ph1
+	_ph[2] = ph2
+	_ph[3] = ph3
+	_lfo = fmod(lfo, TAU)
+	_lp1 = lp1
+	_lp2 = lp2
+	_nlp = nlp
+	_di = (_di + n) % (dl_n * dr_n)
 	for k in MAX_GRAINS:
 		_g_ph[k] = fmod(_g_ph[k], TAU)
 	_pb.push_buffer(buf)

@@ -4,14 +4,17 @@ extends RefCounted
 ## Rule notation: survive / birth / states / neighbourhood, e.g. "4/4/5/M".
 
 # Seed shapes: 0 cube, 1 sphere, 2 full grid, 3 single cell
+# min_d: the lowest seed density the rule survives. Presets keep the Density
+# slider's value but raise it to this: rules that need 13+ of 26 neighbours
+# to survive empty the grid within ~10 steps below 0.5 (checked offline).
 const PRESETS := [
 	{"name": "445", "rule": "4/4/5/M", "shape": 0, "r": 12, "d": 0.5},
 	{"name": "Amoeba", "rule": "9-26/5-7,12-13,15/5/M", "shape": 0, "r": 10, "d": 0.4},
 	{"name": "Architecture", "rule": "4-6/3/2/M", "shape": 0, "r": 6, "d": 0.3},
 	{"name": "Builder 1", "rule": "2,6,9/4,6,8-9/10/M", "shape": 0, "r": 6, "d": 0.3},
 	{"name": "Builder 2", "rule": "5-7/1/2/M", "shape": 0, "r": 2, "d": 0.3},
-	{"name": "Clouds 1", "rule": "13-26/13-14,17-19/2/M", "shape": 2, "r": 0, "d": 0.5},
-	{"name": "Clouds 2", "rule": "12-26/13-14/2/M", "shape": 2, "r": 0, "d": 0.5},
+	{"name": "Clouds 1", "rule": "13-26/13-14,17-19/2/M", "shape": 2, "r": 0, "d": 0.5, "min_d": 0.5},
+	{"name": "Clouds 2", "rule": "12-26/13-14/2/M", "shape": 2, "r": 0, "d": 0.5, "min_d": 0.5},
 	{"name": "Construction", "rule": "0-2,4,6-11,13-17,21-26/9-10,16,23-24/2/M", "shape": 0, "r": 8, "d": 0.4},
 	{"name": "Coral", "rule": "5-8/6-7,9,12/4/M", "shape": 0, "r": 8, "d": 0.5},
 	{"name": "Crystal Growth 1", "rule": "0-6/1,3/2/VN", "shape": 3, "r": 0, "d": 1.0},
@@ -23,9 +26,9 @@ const PRESETS := [
 	{"name": "Pyroclastic", "rule": "4-7/6-8/10/M", "shape": 0, "r": 10, "d": 0.4},
 	{"name": "Sample 1", "rule": "10-26/5,8-26/4/M", "shape": 0, "r": 8, "d": 0.4},
 	{"name": "Shells", "rule": "3,5,7,9,11,15,17,19,21,23-24,26/3,6,8-9,11,14-17,19,24/7/M", "shape": 0, "r": 5, "d": 0.4},
-	{"name": "Slow Decay", "rule": "13-26/10-26/3/M", "shape": 0, "r": 12, "d": 0.5},
+	{"name": "Slow Decay", "rule": "13-26/10-26/3/M", "shape": 0, "r": 12, "d": 0.5, "min_d": 0.5},
 	{"name": "Spiky Growth", "rule": "0-3,7-9,11-13,18,21-22,24,26/13,17,20-26/4/M", "shape": 0, "r": 8, "d": 0.5},
-	{"name": "Stable Structures", "rule": "13-26/14-19/2/M", "shape": 2, "r": 0, "d": 0.5},
+	{"name": "Stable Structures", "rule": "13-26/14-19/2/M", "shape": 2, "r": 0, "d": 0.5, "min_d": 0.5},
 ]
 
 

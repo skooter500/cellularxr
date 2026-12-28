@@ -231,6 +231,8 @@ func _process(delta: float) -> void:
 		_measured_rate = _rate_counter / _rate_timer
 		_rate_counter = 0
 		_rate_timer = 0.0
+	if OS.has_environment("CA_BENCH"):
+		_bench()
 	var shot := OS.get_environment("CA_SCREENSHOT")
 	if shot != "" and Engine.get_process_frames() == int(OS.get_environment("CA_SHOT_FRAME") if OS.has_environment("CA_SHOT_FRAME") else "240"):
 		_screenshot(shot)
@@ -326,7 +328,10 @@ func _apply_preset(i: int) -> void:
 	var p: Dictionary = CARules.PRESETS[i]
 	_apply_rule_string(p.rule)
 	sim.seed_shape = p.shape
-	shape_option.select(p.shape)   # radius and density stay as the sliders set them
+	shape_option.select(p.shape)   # radius and density stay as the sliders set them,
+	if sim.density < float(p.get("min_d", 0.0)):   # unless the rule needs denser
+		density_slider.value = p.min_d   # its value_changed sets sim.density
+		sim.density = p.min_d
 	preset_option.select(i)
 	sim.reseed()
 
@@ -624,3 +629,22 @@ static func _thousands(n: int) -> String:
 		out = "," + s.right(3) + out
 		s = s.left(s.length() - 3)
 	return s + out
+
+
+var _bench_gpu := 0.0
+
+## CA_BENCH: uncapped average frame time over frames 300-900, printed, then quits.
+func _bench() -> void:
+	var vp := get_viewport().get_viewport_rid()
+	var f := Engine.get_process_frames()
+	if f == 1:
+		RenderingServer.viewport_set_measure_render_time(vp, true)
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+		Engine.max_fps = 0
+	elif f == 300:
+		_bench_gpu = Time.get_ticks_usec()
+	elif f == 900:
+		print("BENCH frame_ms=%.3f gpu_ms=%.3f alive=%d" % [(Time.get_ticks_usec() - _bench_gpu) / 600000.0,
+				RenderingServer.viewport_get_measured_render_time_gpu(vp), sim.stats.alive])
+		get_tree().quit()
+
