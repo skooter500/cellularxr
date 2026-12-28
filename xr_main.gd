@@ -96,15 +96,15 @@ var _last_press := {}              # HoloButton -> msec
 var _grabbers: Array[XRNode3D] = []
 var _was_pinching := {}
 var _since_resume := {}            # grabbing hand -> seconds since its pinch came back after a gap
-var _grab_gap := {}                # grabbing hand -> tightest fingertip gap (mm) during the grab
-var _held := {}
+var _grab_gap := {}                # pinching hand -> fingertip-gap state for _letting_go
+var _held := {}                    # grabbing hand -> {lost, open, back}: its pinch is missing; the cube is frozen meanwhile
 var _world_hands: Array = []       # hands pinching in free space: they drag the whole layout
 var _world_seen := {}              # world-drag hand -> seconds in view since it was last lost
 var _world_pause := {}             # world-drag hand -> {open, lost}: its pinch is missing, the drag holds
-var _world_from := Transform3D()
+var _world_from := Transform3D()   # rig pose relative to the world-drag anchor when it began
 var _world_vel := Vector3.ZERO     # m/s: the layout's motion while dragged (for the glide on release)
 var _world_yaw_vel := 0.0          # rad/s: its turn rate likewise
-var _world_pivot := Vector3.ZERO   # the world-drag anchor point the glide turns about   # rig pose relative to the world-drag anchor when it began                    # grabbing hand -> {lost, open, back}: its pinch is missing; the cube is frozen meanwhile
+var _world_pivot := Vector3.ZERO   # the world-drag anchor point the glide turns about
 var _grab_offset := Transform3D()
 var _two := {}
 var audio: CAAudio
@@ -119,6 +119,9 @@ var _handle_mat: StandardMaterial3D
 var _handle_hot_mat: StandardMaterial3D
 var _target := Transform3D()       # where the pinch wants the cube; vol_root eases toward it
 var _has_target := false
+var _help: Node3D                  # the help console, right of the cube; Help fades it in and out
+var _help_on := false
+var _drag_node: Node3D             # what a free-space pinch drags: the rig, or the help console when pinched on
 
 
 func _ready() -> void:
@@ -127,9 +130,12 @@ func _ready() -> void:
 	rig = Node3D.new()
 	rig.name = "rig"
 	add_child(rig)
+	_drag_node = rig
 	_setup_xr_rig()
 	_build_volume()
 	_build_ui()
+	_build_help()
+	_show_help(true)   # on by default; the Help button hides it
 	if not sim.is_valid():
 		info_label.text = "Compute shaders unavailable on this renderer"
 		return
@@ -423,6 +429,7 @@ func _build_ui() -> void:
 		["prev", "Prev", 0.6, false, func(_b): _apply_preset(posmod(preset_index - 1, CARules.PRESETS.size()))],
 		["next", "Next", 0.6, false, func(_b): _apply_preset(posmod(preset_index + 1, CARules.PRESETS.size()))],
 		["sound", "Sound", 0.2, true, func(b): audio.muted = not _is_on(b)],
+		["help", "Help", 0.95, true, func(b): _show_help(_is_on(b))],
 	]
 	_row(c, row_a, 0.0)
 	var row_b := [
@@ -442,6 +449,7 @@ func _build_ui() -> void:
 	_set_toggle(_buttons["dying"], true)
 	_set_toggle(_buttons["spin"], true)
 	_set_toggle(_buttons["sound"], true)
+	_set_toggle(_buttons["help"], true)
 
 	# --- Below the transport: rule editor (survive / birth neighbour counts)
 	# on a tilted desk, shifted down so its top row clears the transport.
@@ -498,6 +506,139 @@ func _build_ui() -> void:
 		var pl := _label(pp, CARules.PRESETS[i].name, Vector3(x + PRESET_BTN * 0.5 + 0.012, y, 0), 40)
 		pl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 		_preset_buttons.append(b)
+
+
+# ---------------------------------------------------------------- help console
+
+# Short lines, "---------" between sections, like skuarewave's console.
+# One entry per line (join, not backslash continuation).
+const HELP_LINES := [
+	"Welcome to Cellular XR",
+	"A living sculpture of cubes",
+	"---------",
+	"In 1970 the mathematician",
+	"John Horton Conway (1937-2020)",
+	"invented the Game of Life:",
+	"cells on a flat grid that are born,",
+	"survive or die by counting",
+	"their eight neighbours",
+	"Born with 3, survive with 2 or 3",
+	"Martin Gardner shared it in",
+	"Scientific American, and it showed",
+	"that a few simple rules can grow",
+	"gliders, oscillators and endless",
+	"complexity",
+	"Cellular XR takes the idea into",
+	"three dimensions: 26 neighbours",
+	"and rules of your own",
+	"---------",
+	"Each cell is alive or empty",
+	"Each step it counts its live neighbours",
+	"Survive: a live cell stays alive",
+	"  if its count is on the Survive list",
+	"Birth: an empty cell comes alive",
+	"  if its count is on the Birth list",
+	"More states: dying cells fade out",
+	"---------",
+	"Tap buttons with a fingertip",
+	"Presets on the left",
+	"Survive and Birth on the desk",
+	"Sliders on the right",
+	"---------",
+	"Pinch the cube to move it",
+	"Pinch a corner to resize it",
+	"Pinch empty space to move everything",
+	"Pinch this text to move it",
+	"Draw adds cells, Erase removes them",
+	"Every rule makes its own sound",
+	"---------",
+	"Created by Dr. Bryan Duggan",
+	"@skooter500",
+	"---------",
+	"Preset rules from the 3D cellular",
+	"automata collection by Softology",
+	"---------",
+	"Made with Godot Engine",
+	"(c) Juan Linietsky, Ariel Manzur",
+	"and Godot Engine contributors. MIT license",
+	"godotengine.org/license",
+	"---------",
+	"Thanks to the Godot XR team",
+	"and the Godot Community",
+	"---------",
+]
+const HELP_LINES_SHOWN := 22       # the console scrolls: only the newest lines show
+const HELP_LOOP_PAUSE := 6.0       # s on the last page before it types from the top again
+const CONSOLE_FONT := preload("res://fonts/Minecraft.ttf")   # skuarewave's console font
+const HELP_FONT_SIZE := 44
+const HELP_WIDTH := 0.8            # m: the console's line width
+const HELP_HEIGHT := 0.56          # m: how tall HELP_LINES_SHOWN lines run (for pinching it)
+const HELP_POS := Vector3(0.75, 0.5, -0.6)   # top centre of the console, right of the cube
+const FADE_SEC := 0.6
+var _help_tw: Typewriter
+var _help_fade: Tween
+
+
+## The help console: skuarewave's console look (its pixel font, top-left
+## aligned, typed out a character at a time), standing right of the cube
+## and facing the head. Hidden until Help; a pinch on it moves it.
+func _build_help() -> void:
+	_help = _panel("help", HELP_POS)
+	var t := _label(_help, "", Vector3.ZERO, HELP_FONT_SIZE)
+	t.font = CONSOLE_FONT
+	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	t.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+	t.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	t.width = HELP_WIDTH / t.pixel_size
+	_help_tw = Typewriter.new()
+	_help_tw.label = t
+	_help_tw.max_lines = HELP_LINES_SHOWN
+	_help_tw.finished.connect(func() -> void:
+		await get_tree().create_timer(HELP_LOOP_PAUSE).timeout
+		if _help_on and _help_tw.is_done():
+			_help_tw.type("\n".join(HELP_LINES)))
+	_help.add_child(_help_tw)
+	_help.visible = false
+
+
+func _show_help(on: bool) -> void:
+	_help_on = on
+	if _help_fade and _help_fade.is_valid():
+		_help_fade.kill()
+	if on:
+		_help_tw.type("\n".join(HELP_LINES))
+	_help_fade = _fade(_help, on)
+
+
+## True if world point p is on the help console (when it is showing).
+func _on_help(p: Vector3) -> bool:
+	if not _help_on:
+		return false
+	var l := _help.global_transform.affine_inverse() * p
+	var m := 0.05
+	return absf(l.x) <= HELP_WIDTH * 0.5 + m and l.y <= m and l.y >= -HELP_HEIGHT - m and absf(l.z) <= 0.1
+
+
+## Fades a node and everything under it in (show) or out over secs, by the
+## geometry's own transparency, so it works the same for any of them.
+## Fading out hides the node at the end.
+func _fade(node: Node3D, show: bool, secs := FADE_SEC) -> Tween:
+	var geos: Array = node.find_children("*", "GeometryInstance3D", true, false)
+	if node is GeometryInstance3D:
+		geos.append(node)
+	var tw := create_tween().set_parallel(true)
+	if show:
+		if not node.visible:
+			for g in geos:
+				g.transparency = 1.0
+		node.visible = true
+		for g in geos:
+			tw.tween_property(g, "transparency", 0.0, secs)
+	else:
+		for g in geos:
+			tw.tween_property(g, "transparency", 1.0, secs)
+		tw.chain().tween_callback(func() -> void: node.visible = false)
+	return tw
 
 
 ## A node on the right-hand arc around the head, turned to face it, for slider i.
@@ -837,6 +978,12 @@ func _update_grab(delta: float) -> void:
 				_was_pinching[h] = true
 				changed = true
 			elif _grabbers.is_empty() and h not in _world_hands:
+				if _world_hands.is_empty():
+					# A pinch on the help console moves just the console;
+					# anywhere else moves everything.
+					_drag_node = _help if _on_help(_pinch_point(h)) else rig
+					_world_vel = Vector3.ZERO
+					_world_yaw_vel = 0.0
 				_world_hands.append(h)
 				_grab_gap.erase(h)
 				_begin_world_drag()
@@ -981,7 +1128,7 @@ func _world_anchor() -> Transform3D:
 func _begin_world_drag() -> void:
 	if _world_hands.is_empty():
 		return
-	_world_from = _world_anchor().affine_inverse() * rig.global_transform
+	_world_from = _world_anchor().affine_inverse() * _drag_node.global_transform
 
 
 func _update_world_drag(delta: float) -> void:
@@ -1038,11 +1185,11 @@ func _update_world_drag(delta: float) -> void:
 		return
 	var anchor := _world_anchor()
 	var target := anchor * _world_from
-	var cur := rig.global_transform
+	var cur := _drag_node.global_transform
 	var k := 1.0 - exp(-WORLD_SMOOTH * delta)
 	var q := cur.basis.get_rotation_quaternion().slerp(target.basis.get_rotation_quaternion(), k)
 	var next := Transform3D(Basis(q), cur.origin.lerp(target.origin, k))
-	rig.global_transform = next
+	_drag_node.global_transform = next
 	# Track how fast the layout is moving and turning (smoothed over ~50 ms)
 	# so that letting go glides it to a stop instead of halting dead.
 	var dt := maxf(delta, 1e-4)
@@ -1069,7 +1216,7 @@ func _world_coast(delta: float) -> void:
 	var turn := Transform3D(Basis(Vector3.UP, _world_yaw_vel * delta), Vector3.ZERO)
 	var about := Transform3D(Basis(), _world_pivot) * turn * Transform3D(Basis(), -_world_pivot)
 	var step := _world_vel * delta
-	rig.global_transform = Transform3D(Basis(), step) * about * rig.global_transform
+	_drag_node.global_transform = Transform3D(Basis(), step) * about * _drag_node.global_transform
 	_world_pivot += step
 	var decay := exp(-delta / WORLD_COAST_TAU)
 	_world_vel *= decay

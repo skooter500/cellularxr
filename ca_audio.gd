@@ -32,6 +32,11 @@ var muted := false:
 	set(v):
 		muted = v
 		_apply_volume()
+## 0..1 multiplier on top of level, for fading the sound in and out (lobby).
+var fade := 1.0:
+	set(v):
+		fade = v
+		_apply_volume()
 
 # Inputs, set each frame by update_from().
 var _alive_amt := 0.0
@@ -127,7 +132,8 @@ func _make_fx_bus() -> StringName:
 
 
 func _apply_volume() -> void:
-	volume_db = -80.0 if muted or level <= 0.001 else linear_to_db(level)
+	var v := level * fade
+	volume_db = -80.0 if muted or v <= 0.001 else linear_to_db(v)
 
 
 ## Reads the simulation's rule and latest statistics.
