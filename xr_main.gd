@@ -52,6 +52,10 @@ const GRAB_SMOOTH := 8.0
 const GRAB_COAST_TAU := 0.35       # s: a dropped-out grab keeps turning this long-ish, slowing
 const GRAB_RESUME_SMOOTH := 2.5    # easing rate right after a grab comes back from a dropout (glide, not snap)
 const GRAB_RESUME_SEC := 0.6       # s over which it ramps back up to GRAB_SMOOTH
+const WORLD_ARM_SEC := 0.15        # s: a free-space pinch must be held this long before it moves anything
+const WORLD_DEADZONE_M := 0.02     # m: ...and the hand moved this far
+const WORLD_DEADZONE_DEG := 10.0   # deg: ...or turned this much
+const WORLD_UI_CLEAR_M := 0.06     # m: pinches closer than this to a button or slider never move the world
 const WORLD_COAST_TAU := 0.12     # s: how quickly the layout glides to a stop after a world drag lets go
 const WORLD_SMOOTH := 14.0         # world drag easing: higher = tighter to the hand, lower = less jitter           # higher = snappier; the cube eases toward the pinch pose
 const MOMENTARY_COOLDOWN_MS := 350
@@ -110,6 +114,9 @@ var _world_from := Transform3D()   # rig pose relative to the world-drag anchor 
 var _world_vel := Vector3.ZERO     # m/s: the layout's motion while dragged (for the glide on release)
 var _world_yaw_vel := 0.0          # rad/s: its turn rate likewise
 var _world_pivot := Vector3.ZERO   # the world-drag anchor point the glide turns about
+var _world_armed := false          # the current world drag got past the stray-pinch guard
+var _world_start := Transform3D()  # the anchor when the drag began (for the deadzone)
+var _world_hold := 0.0             # s the drag has been held before arming
 var _grab_offset := Transform3D()
 var _two := {}
 var audio: CAAudio
@@ -525,31 +532,29 @@ func _build_ui() -> void:
 # One entry per line (join, not backslash continuation).
 const HELP_LINES := [
 	"Cellular XR",
-	"A living system of sKuares",
 	"---------",
-	"Tap buttons with a fingertip",
-	"Presets on the left",
+	"Tap buttons with fingertip",
+	"Presets are on the left",
 	"Survive and Birth on the desk",
 	"Sliders on the right",
 	"---------",
-	"Pinch the cube to move it",
-	"Pinch a corner to resize it",
 	"Pinch empty space to move everything",
-	"Pinch this text to move it",
-	"Draw adds cells, Erase removes them",
-	"Every rule has its own sound",
+	"Or walk",
+	"Pinch this text to move it",	
+	"Pinch inside the cube to move it",
+	"Pinch a corner to resize",
+	"Draw adds cells, Erase will remove them",
+	"Rules have sounds",
 	"---------",
-	"Created by Dr. Bryan Duggan",
-	"@skooter500",
+	"Created by @skooter500",
 	"---------",
 	"Based on the Game of Life",
 	"by John Horton Conway (1937-2020)",
-	"Shared by Martin Gardner in",
 	"Scientific American, October 1970",
 	"---------",
 	"THE RULES OF LIFE",
-	"Every cell has 8 neighbours.",
-	"Each step, all at once:",
+	"Cells have 8 neighbours.",
+	"Each generation:",
 	"Loneliness: a live cell with",
 	"  fewer than 2 live neighbours dies",
 	"Overpopulation: a live cell with",
@@ -586,9 +591,30 @@ const HELP_LINES := [
 	"  ###~~     ~##~~",
 	"  ~~~~~     ~#~~~",
 	"---------",
-	"CELLULAR XR IN 3D",
-	"Every cell has 26 neighbours",
-	"and you set the rules.",
+	"Mathematics is the simple bit.",
+	"It's the stuff we can understand.",
+	"It's cats that are complicated.",
+	"I mean, what is it in those little",
+	"molecules and stuff that make one cat",
+	"behave differently to another,",
+	"or that make a cat?",
+	"  - John Horton Conway, 2004",
+	"---------",
+	"There is grandeur in this view of life,",
+	"with its several powers, having been",
+	"originally breathed into a few forms",
+	"or into one; and that, whilst this",
+	"planet has gone cycling on according",
+	"to the fixed law of gravity, from so",
+	"simple a beginning endless forms most",
+	"beautiful and most wonderful have been,",
+	"and are being, evolved.",
+	"  - Charles Darwin",
+	"  On the Origin of Species, 1859",
+	"---------",
+	"CELLULAR XR IN THREE DIMENSIONS!",
+	"Cells have 26 neighbours",
+	"You set the rules.",
 	"A rule reads",
 	"  survive / birth / states / N",
 	"Clouds 1 is",
@@ -612,7 +638,6 @@ const HELP_LINES := [
 	"---------",
 	"Thanks to the Godot XR team,",
 	"Godó Gaedhleach",
-	"and the Godot Community",
 	"---------",
 ]
 const HELP_LINES_SHOWN := 22       # the console scrolls: only the newest lines show
@@ -656,6 +681,20 @@ func _show_help(on: bool) -> void:
 	if on:
 		_help_tw.type("\n".join(HELP_LINES))
 	_help_fade = _fade(_help, on)
+
+
+## True if world point p is within WORLD_UI_CLEAR_M of a button or slider
+## (a hand tapping controls often closes enough to read as a pinch).
+func _near_controls(p: Vector3) -> bool:
+	for b in _buttons.values():
+		var n := b as Node3D
+		if n and n.is_visible_in_tree() and n.global_position.distance_to(p) < WORLD_UI_CLEAR_M:
+			return true
+	for g in _sliders.values():
+		var n := g as Node3D
+		if n and n.is_visible_in_tree() and n.global_position.distance_to(p) < WORLD_UI_CLEAR_M:
+			return true
+	return false
 
 
 ## True if world point p is on the help console (when it is showing).
@@ -1035,7 +1074,7 @@ func _update_grab(delta: float) -> void:
 				_corner_of[h] = c
 				_was_pinching[h] = true
 				changed = true
-			elif _grabbers.is_empty() and h not in _world_hands:
+			elif _grabbers.is_empty() and h not in _world_hands and not _near_controls(_pinch_point(h)):
 				if _world_hands.is_empty():
 					# A pinch on the help console moves just the console;
 					# anywhere else moves everything.
@@ -1251,8 +1290,13 @@ func _world_anchor() -> Transform3D:
 
 func _begin_world_drag() -> void:
 	if _world_hands.is_empty():
+		_world_armed = false
 		return
-	_world_from = _world_anchor().affine_inverse() * _drag_node.global_transform
+	var anchor := _world_anchor()
+	_world_from = anchor.affine_inverse() * _drag_node.global_transform
+	if not _world_armed:
+		_world_start = anchor   # the deadzone is measured from here
+		_world_hold = 0.0
 
 
 func _update_world_drag(delta: float) -> void:
@@ -1308,6 +1352,19 @@ func _update_world_drag(delta: float) -> void:
 		_world_coast(delta)   # nothing dragging, or a dragging hand is paused
 		return
 	var anchor := _world_anchor()
+	# Guard against stray pinches (a hand closing while tapping buttons or
+	# resting): the pinch must be held WORLD_ARM_SEC and the hand moved
+	# WORLD_DEADZONE_M or turned WORLD_DEADZONE_DEG before anything moves.
+	# The anchor stays where the pinch began, so once armed the layout
+	# eases onto the hand with no lost motion.
+	if not _world_armed:
+		_world_hold += delta
+		var moved := anchor.origin.distance_to(_world_start.origin)
+		var turned := rad_to_deg(anchor.basis.get_rotation_quaternion().angle_to(_world_start.basis.get_rotation_quaternion()))
+		if _world_hold < WORLD_ARM_SEC or (moved < WORLD_DEADZONE_M and turned < WORLD_DEADZONE_DEG):
+			_world_coast(delta)
+			return
+		_world_armed = true
 	var target := anchor * _world_from
 	var cur := _drag_node.global_transform
 	var k := 1.0 - exp(-WORLD_SMOOTH * delta)
