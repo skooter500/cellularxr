@@ -2,13 +2,13 @@
 
 importer="font_data_dynamic"
 type="FontFile"
-uid="uid://cwsq8jqobdq4c"
-path="res://.godot/imported/Minecraft.ttf-e6722a4c8b9733825dcf3450454c3442.fontdata"
+uid="uid://du3yp666vuapl"
+path="res://.godot/imported/PixelOperatorMono8.ttf-32d369cc115c70e03b7e6071a073f69f.fontdata"
 
 [deps]
 
-source_file="res://fonts/Minecraft.ttf"
-dest_files=["res://.godot/imported/Minecraft.ttf-e6722a4c8b9733825dcf3450454c3442.fontdata"]
+source_file="res://fonts/PixelOperatorMono8.ttf"
+dest_files=["res://.godot/imported/PixelOperatorMono8.ttf-32d369cc115c70e03b7e6071a073f69f.fontdata"]
 
 [params]
 

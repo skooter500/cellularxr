@@ -25,6 +25,7 @@ const LEFT_HAND := preload("res://addons/hand_pose_detector/hands/LeftHandHumano
 const RIGHT_HAND := preload("res://addons/hand_pose_detector/hands/RightHandHumanoid.gltf")
 
 const GRID_SIZES := [32, 48, 64, 80, 96, 112]
+const QUEST_MAX_GRID := 80         # Quest 3 tops out here (the Aura goes to 112)
 const PANEL_DISTANCE := 1.65       # rig origin in front of the head (m): the player stands 1.1 m back from the layout's head point
 const PANEL_HEIGHT := 0.04         # rig origin height relative to the head (m): the camera script's default (-0.16) + 0.2
 const HEAD := Vector3(0, 0.16, 0.55)  # the layout's head point in rig space: panels face it, sliders arc around it
@@ -44,9 +45,13 @@ const GRAB_OPEN_MM := 9.0          # mm: fingertips this much wider than their t
 const GRAB_GAP_RECOVER := 15.0     # mm/s: how fast that tightest gap drifts back up (filters misreads)
 const GRAB_OPEN_SPEED := 60.0      # mm/s: the gap must be widening this fast to count as letting go
 const GRAB_SETTLE_SPEED := 20.0    # mm/s: slower than this the fingers are holding still
+const GRAB_TWIST_SPEED := 1.5      # rad/s: a hand turning faster than this isn't letting go (gap readings jump; logged releases turn < 1)
 const GRAB_SETTLE_SEC := 0.25      # s: held still this long with the pinch on = still pinching
 const WORLD_LOST_HOLD := 3.0       # s: a world drag survives the hand leaving tracking this long
 const GRAB_SMOOTH := 8.0
+const GRAB_COAST_TAU := 0.35       # s: a dropped-out grab keeps turning this long-ish, slowing
+const GRAB_RESUME_SMOOTH := 2.5    # easing rate right after a grab comes back from a dropout (glide, not snap)
+const GRAB_RESUME_SEC := 0.6       # s over which it ramps back up to GRAB_SMOOTH
 const WORLD_COAST_TAU := 0.12     # s: how quickly the layout glides to a stop after a world drag lets go
 const WORLD_SMOOTH := 14.0         # world drag easing: higher = tighter to the hand, lower = less jitter           # higher = snappier; the cube eases toward the pinch pose
 const MOMENTARY_COOLDOWN_MS := 350
@@ -119,6 +124,10 @@ var _handle_mat: StandardMaterial3D
 var _handle_hot_mat: StandardMaterial3D
 var _target := Transform3D()       # where the pinch wants the cube; vol_root eases toward it
 var _has_target := false
+var _target_prev := Transform3D()
+var _target_frame := -10
+var _target_vel := Vector3.ZERO     # m/s: the grab target's motion (for coasting through dropouts)
+var _target_ang_vel := Vector3.ZERO # rad/s: its spin likewise
 var _help: Node3D                  # the help console, right of the cube; Help fades it in and out
 var _help_on := false
 var _drag_node: Node3D             # what a free-space pinch drags: the rig, or the help console when pinched on
@@ -513,32 +522,8 @@ func _build_ui() -> void:
 # Short lines, "---------" between sections, like skuarewave's console.
 # One entry per line (join, not backslash continuation).
 const HELP_LINES := [
-	"Welcome to Cellular XR",
-	"A living sculpture of cubes",
-	"---------",
-	"In 1970 the mathematician",
-	"John Horton Conway (1937-2020)",
-	"invented the Game of Life:",
-	"cells on a flat grid that are born,",
-	"survive or die by counting",
-	"their eight neighbours",
-	"Born with 3, survive with 2 or 3",
-	"Martin Gardner shared it in",
-	"Scientific American, and it showed",
-	"that a few simple rules can grow",
-	"gliders, oscillators and endless",
-	"complexity",
-	"Cellular XR takes the idea into",
-	"three dimensions: 26 neighbours",
-	"and rules of your own",
-	"---------",
-	"Each cell is alive or empty",
-	"Each step it counts its live neighbours",
-	"Survive: a live cell stays alive",
-	"  if its count is on the Survive list",
-	"Birth: an empty cell comes alive",
-	"  if its count is on the Birth list",
-	"More states: dying cells fade out",
+	"Cellular XR",
+	"A living system of sKuares",
 	"---------",
 	"Tap buttons with a fingertip",
 	"Presets on the left",
@@ -550,30 +535,89 @@ const HELP_LINES := [
 	"Pinch empty space to move everything",
 	"Pinch this text to move it",
 	"Draw adds cells, Erase removes them",
-	"Every rule makes its own sound",
+	"Every rule has its own sound",
 	"---------",
 	"Created by Dr. Bryan Duggan",
 	"@skooter500",
 	"---------",
-	"Preset rules from the 3D cellular",
-	"automata collection by Softology",
+	"Based on the Game of Life",
+	"by John Horton Conway (1937-2020)",
+	"Shared by Martin Gardner in",
+	"Scientific American, October 1970",
+	"---------",
+	"THE RULES OF LIFE",
+	"Every cell has 8 neighbours.",
+	"Each step, all at once:",
+	"Loneliness: a live cell with",
+	"  fewer than 2 live neighbours dies",
+	"Overpopulation: a live cell with",
+	"  more than 3 live neighbours dies",
+	"Survival: with 2 or 3 it lives on",
+	"Birth: an empty cell with exactly",
+	"  3 live neighbours comes alive",
+	"---------",
+	"IN CODE",
+	"n = live_neighbours(cell)",
+	"if alive:",
+	"    alive = n == 2 or n == 3",
+	"else:",
+	"    alive = n == 3",
+	"---------",
+	"BLOCK: never changes",
+	"  ....",
+	"  .##.",
+	"  .##.",
+	"  ....",
+	"---------",
+	"BLINKER: flips every step",
+	"  .....        .....",
+	"  ..#..        .....",
+	"  ..#..   ->   .###.",
+	"  ..#..        .....",
+	"  .....        .....",
+	"---------",
+	"GLIDER: walks across the grid",
+	"  .#...        .....",
+	"  ..#..        #.#..",
+	"  ###..   ->   .##..",
+	"  .....        .#...",
+	"---------",
+	"CELLULAR XR IN 3D",
+	"Every cell has 26 neighbours",
+	"and you set the rules.",
+	"A rule reads",
+	"  survive / birth / states / N",
+	"Clouds 1 is",
+	"  13-26 / 13-14,17-19 / 2 / M",
+	"  live cells survive with 13-26,",
+	"  empty cells are born with",
+	"  13-14 or 17-19 live neighbours",
+	"States: above 2, dying cells fade",
+	"  through states before vanishing",
+	"N: M counts all 26 (Moore),",
+	"  VN only the 6 faces (von Neumann)",
+	"---------",
+	"Preset rules from Softology's",
+	"3D cellular automata collection",
 	"---------",
 	"Made with Godot Engine",
 	"(c) Juan Linietsky, Ariel Manzur",
-	"and Godot Engine contributors. MIT license",
+	"and Godot Engine contributors.",
+	"MIT license",
 	"godotengine.org/license",
 	"---------",
-	"Thanks to the Godot XR team",
+	"Thanks to the Godot XR team,",
+	"Godó Gaedhleach",
 	"and the Godot Community",
 	"---------",
 ]
 const HELP_LINES_SHOWN := 22       # the console scrolls: only the newest lines show
 const HELP_LOOP_PAUSE := 6.0       # s on the last page before it types from the top again
-const CONSOLE_FONT := preload("res://fonts/Minecraft.ttf")   # skuarewave's console font
+const CONSOLE_FONT := preload("res://fonts/PixelOperatorMono8.ttf")   # monospaced pixel font (CC0), so the ASCII art lines up
 const HELP_FONT_SIZE := 44
 const HELP_WIDTH := 0.8            # m: the console's line width
 const HELP_HEIGHT := 0.56          # m: how tall HELP_LINES_SHOWN lines run (for pinching it)
-const HELP_POS := Vector3(0.75, 0.5, -0.6)   # top centre of the console, right of the cube
+const HELP_POS := Vector3(0.75, 0.3, -0.6)   # top centre of the console, right of the cube
 const FADE_SEC := 0.6
 var _help_tw: Typewriter
 var _help_fade: Tween
@@ -728,9 +772,16 @@ func _update_paint() -> void:
 
 
 func _cycle_grid(b: HoloButton) -> void:
-	_set_grid((grid_index + 1) % GRID_SIZES.size())
+	_set_grid((grid_index + 1) % _grid_count())
 	sim.reseed()
 	b.get_meta("label").text = "%d^3" % GRID_SIZES[grid_index]
+
+
+## How many of GRID_SIZES this headset offers: Quest 3 stops at QUEST_MAX_GRID.
+func _grid_count() -> int:
+	if OS.get_model_name().to_lower().contains("quest"):
+		return GRID_SIZES.find(QUEST_MAX_GRID) + 1
+	return GRID_SIZES.size()
 
 
 func _set_grid(i: int) -> void:
@@ -924,7 +975,10 @@ func _update_grab(delta: float) -> void:
 				# cameras' view) or the gesture flickered. Hold the cube still
 				# instead of dropping it, and carry on if the pinch comes back.
 				if not _held.has(h):
-					print("grab %s: pinch missing (tracked=%s) - holding" % [h.name, tracked])
+					print("grab %s: pinch missing (tracked=%s) - holding  %s" % [h.name, tracked,
+						h.call("track_report") if h.has_method("track_report") else ""])
+				elif Engine.get_process_frames() % 18 == 0 and h.has_method("track_report"):
+					print("grab %s:   still missing  %s" % [h.name, h.track_report()])
 				var st: Dictionary = _held.get(h, {"lost": 0.0, "open": 0.0, "back": INF})
 				_held[h] = st
 				var release := false
@@ -1001,6 +1055,7 @@ func _update_grab(delta: float) -> void:
 		if opening:
 			_has_target = false
 		elif _has_target:
+			_coast_target(delta)   # out of view: carry on the way it was going, slowing
 			_ease_toward_target(delta)
 		return
 	if _grabbers.size() == 1 and int(_corner_of[_grabbers[0]]) >= 0:
@@ -1030,7 +1085,50 @@ func _update_grab(delta: float) -> void:
 		_target = Transform3D(Basis(), mid) * t * Transform3D(Basis(), -_two.mid) * _two.xform
 		_has_target = true
 	if _has_target:
+		_track_target_motion(delta)
 		_ease_toward_target(delta)
+
+
+## While a hand drives the cube: how fast its target moves and turns
+## (smoothed over ~50 ms), for _coast_target.
+func _track_target_motion(delta: float) -> void:
+	var dt := maxf(delta, 1e-4)
+	var frame := Engine.get_process_frames()
+	if _target_frame == frame - 1:
+		var kv := 1.0 - exp(-dt / 0.05)
+		var dq := (_target.basis.get_rotation_quaternion() * _target_prev.basis.get_rotation_quaternion().inverse()).normalized()
+		var ang := dq.get_angle()
+		var w := Vector3.ZERO
+		if ang > 1e-5:
+			if ang > PI:
+				ang -= TAU
+			w = dq.get_axis() * ang / dt
+		_target_vel = _target_vel.lerp((_target.origin - _target_prev.origin) / dt, kv)
+		_target_ang_vel = _target_ang_vel.lerp(w, kv)
+	else:
+		_target_vel = Vector3.ZERO
+		_target_ang_vel = Vector3.ZERO
+	_target_prev = _target
+	_target_frame = frame
+
+
+## The grabbing hand dropped out of tracking (the Aura loses a hand whose
+## palm turns to the face: no data at all, nothing to follow): keep moving
+## and turning the target as the hand was, slowing over GRAB_COAST_TAU, so
+## a turn carries on through the gap instead of stopping dead.
+func _coast_target(delta: float) -> void:
+	if _target_vel.length() < 0.002 and _target_ang_vel.length() < 0.02:
+		return
+	var w := _target_ang_vel * delta
+	var spin := Basis(w.normalized(), w.length()) if w.length() > 1e-6 else Basis()
+	var o := _target.origin
+	var sc := _target.basis.get_scale()
+	var rot := (spin * _target.basis.orthonormalized()).orthonormalized()
+	_target = Transform3D(rot.scaled(sc), o + _target_vel * delta)
+	var decay := exp(-delta / GRAB_COAST_TAU)
+	_target_vel *= decay
+	_target_ang_vel *= decay
+	_target_frame = -10   # motion restarts from zero when the hand is back
 
 
 func _release_cube(h: XRNode3D) -> void:
@@ -1046,12 +1144,15 @@ func _latched(h: XRNode3D) -> bool:
 	return bool((_grab_gap.get(h, {}) as Dictionary).get("latched", false))
 
 
-## Lets go of cube grabs whose fingers are opening and world drags that are
+## Lets go of cube grabs whose fingers are opening or whose pinch is
+## missing (a hand that dropped out of tracking is held for GRAB_LOST_HOLD
+## in case it comes back, and that used to block the other hand: no world
+## drag, and a frozen two-hand grab on the cube), and world drags that are
 ## paused, so a fresh pinch by the other hand starts clean. True if any.
 func _drop_stale_holds() -> bool:
 	var any := false
 	for g in _grabbers.duplicate():
-		if _latched(g):
+		if _latched(g) or _held.has(g):
 			print("grab %s: released (other hand took over)" % g.name)
 			_release_cube(g)
 			any = true
@@ -1082,16 +1183,33 @@ func _letting_go(h: XRNode3D, delta: float) -> bool:
 	if gap < 0.0:
 		return opening or bool(st.get("latched", false))
 	var frame := Engine.get_process_frames()
+	var q := h.global_basis.get_rotation_quaternion()
 	if st.is_empty():
-		st = {"tight": gap, "prev": gap, "vel": 0.0, "latched": false, "still": 0.0, "frame": frame}
+		st = {"tight": gap, "prev": gap, "vel": 0.0, "latched": false, "still": 0.0, "frame": frame,
+			"q": q, "twist": 0.0}
 		_grab_gap[h] = st
 	if int(st.frame) != frame - 1:
 		st.prev = gap   # missed frames (hand out of view, tips unreadable): no speed from the gap
 		st.vel = 0.0
+		st.q = q
+		st.twist = 0.0
 	st.frame = frame
 	var raw := (gap - float(st.prev)) / maxf(delta, 1e-3)
 	st.prev = gap
 	st.vel = lerpf(float(st.vel), raw, 0.5)
+	# How fast the hand is turning (rad/s, smoothed). A fast wrist turn makes
+	# the fingertip readings jump, which looks just like fingers opening (the
+	# cube froze mid-twist with the pinch still on), and nobody lets go
+	# mid-twist: while turning fast, the gap test is ignored.
+	var ang := (st.q as Quaternion).angle_to(q)
+	st.q = q
+	st.twist = lerpf(float(st.twist), ang / maxf(delta, 1e-3), 0.6)
+	if float(st.twist) > GRAB_TWIST_SPEED:
+		if st.latched:
+			print("grab %s: opening cancelled - hand turning %.1f rad/s" % [h.name, st.twist])
+		st.latched = false
+		st.tight = minf(float(st.tight), gap)
+		return opening
 	if st.latched:
 		st.still = float(st.still) + delta if absf(st.vel) < GRAB_SETTLE_SPEED else 0.0
 		if gap <= float(st.tight) + GRAB_OPEN_MM or st.still > GRAB_SETTLE_SEC:
@@ -1104,6 +1222,8 @@ func _letting_go(h: XRNode3D, delta: float) -> bool:
 		if gap > float(st.tight) + GRAB_OPEN_MM and st.vel > GRAB_OPEN_SPEED:
 			st.latched = true
 			st.still = 0.0
+			print("grab %s: fingers opening (gap %.0f mm, tightest %.0f, %.0f mm/s, turning %.1f rad/s)" % [
+				h.name, gap, st.tight, st.vel, st.twist])
 	return opening or st.latched
 
 
@@ -1228,7 +1348,15 @@ func _world_coast(delta: float) -> void:
 ## spring and hand-tracking jitter is filtered out. After release it glides
 ## to the last target and stops.
 func _ease_toward_target(delta: float) -> void:
-	var a := 1.0 - exp(-GRAB_SMOOTH * delta)
+	# Just after a grabbing hand comes back from a tracking dropout, ease
+	# slowly: the hand has usually turned meanwhile, and catching up at the
+	# normal rate reads as a snap. Ramps back to normal over GRAB_RESUME_SEC.
+	var smooth := GRAB_SMOOTH
+	for h in _grabbers:
+		var t := float(_since_resume.get(h, INF))
+		if t < GRAB_RESUME_SEC:
+			smooth = minf(smooth, lerpf(GRAB_RESUME_SMOOTH, GRAB_SMOOTH, t / GRAB_RESUME_SEC))
+	var a := 1.0 - exp(-smooth * delta)
 	var cur := vol_root.global_transform
 	var cur_s := cur.basis.get_scale().x
 	var tgt_s := _target.basis.get_scale().x

@@ -167,6 +167,23 @@ func is_opening(sec := 0.04) -> bool:
 	return gesture != "" and _open_for >= sec
 
 
+## One line on what the runtime reports for this hand (for the grab logs):
+## tracking data, palm position/orientation valid+tracked, tips valid, gap.
+func track_report() -> String:
+	var ht := _get_hand_tracker()
+	if ht == null:
+		return "[no tracker]"
+	var pf := ht.get_hand_joint_flags(XRHandTracker.HAND_JOINT_PALM)
+	var F := XRHandTracker
+	return "[data=%s palm pos v%d t%d rot v%d t%d tips v%d%d gap=%.0f gesture='%s']" % [
+		ht.has_tracking_data,
+		int(pf & F.HAND_JOINT_FLAG_POSITION_VALID != 0), int(pf & F.HAND_JOINT_FLAG_POSITION_TRACKED != 0),
+		int(pf & F.HAND_JOINT_FLAG_ORIENTATION_VALID != 0), int(pf & F.HAND_JOINT_FLAG_ORIENTATION_TRACKED != 0),
+		int(_joint_flag(ht, F.HAND_JOINT_THUMB_TIP, F.HAND_JOINT_FLAG_POSITION_VALID)),
+		int(_joint_flag(ht, F.HAND_JOINT_INDEX_FINGER_TIP, F.HAND_JOINT_FLAG_POSITION_VALID)),
+		tip_gap_mm(), gesture]
+
+
 ## Thumb-to-index fingertip gap in mm, or -1 when the tips can't be read.
 func tip_gap_mm() -> float:
 	return _tip_distance_mm(_get_hand_tracker())
